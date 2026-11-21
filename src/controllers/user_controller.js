@@ -55,45 +55,8 @@ async function normalizeDeviceUserId(data, adminId, excludeUserId = null) {
 }
 
 // Generate JWT
-/**
- * Canonicalise an IP before it lands in the audit table.
- *
- * Node reports IPv4 clients as IPv4-mapped IPv6 on a dual-stack socket, so a
- * real address arrives as "::ffff:203.0.113.9" — the prefix is noise an admin
- * shouldn't have to mentally strip. Loopback likewise arrives as "::1", which
- * reads as garbage in the UI; store the canonical 127.0.0.1 instead. Loopback
- * means the request reached the API on the same host: local development, or a
- * production request that arrived without X-Forwarded-For.
- */
-const normalizeIp = (ip) => {
-    if (!ip) return null;
-    const stripped = String(ip).replace(/^::ffff:/i, '').trim();
-    if (!stripped) return null;
-    return stripped === '::1' ? '127.0.0.1' : stripped;
-};
-
-const isLoopbackOrPrivate = (ip) =>
-    !!ip && (ip === '127.0.0.1' || /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|fc|fd)/i.test(ip));
-
-/**
- * The client's address, or null when it cannot be told apart from other clients.
- *
- * In production the API sits behind Nginx, so the socket peer is loopback and
- * the client is in X-Forwarded-For. Only the LAST entry of that header is
- * trustworthy: it is the one the nearest proxy appended. The first entry is
- * whatever the client itself sent, so reading it (as this file used to) let
- * anyone write any address into the access log -- or dodge a per-address limit
- * by sending a new one on every request.
- *
- * A loopback peer with no forwarding header (local development) returns null:
- * every request looks identical, so a per-address limit must not apply.
- */
-const clientIp = (req) => {
-    const peer = normalizeIp(req.socket?.remoteAddress || req.ip);
-    if (peer && !isLoopbackOrPrivate(peer)) return peer;
-    const hops = String(req.headers['x-forwarded-for'] || '').split(',').map((s) => s.trim()).filter(Boolean);
-    return hops.length ? normalizeIp(hops[hops.length - 1]) : null;
-};
+// The caller's address, for the access log (see utils/client_ip.js).
+const { normalizeIp, clientIp } = require('../utils/client_ip');
 
 /**
  * Append a login/logout row to the real access log.
@@ -574,9 +537,11 @@ function sensitiveChanges(current, updateData, files) {
             changed.add('bank');
         }
     }
-    // An uploaded scan can never be "unchanged": it replaces what is on file.
-    if (files?.panCard?.length) changed.add('pan');
-    if (files?.aadhaarCard?.length) changed.add('aadhaar');
+    // An uploaded scan REPLACING one on file is a change. A first scan, with
+    // nothing on file yet, is not: an employee may always add the missing
+    // document, so the admin isn't left collecting photos by hand.
+    if (files?.panCard?.length && current.panCardUrls?.length) changed.add('pan');
+    if (files?.aadhaarCard?.length && current.aadhaarCardUrls?.length) changed.add('aadhaar');
     return changed;
 }
 
@@ -1280,6 +1245,30 @@ exports.updateUser = async (req, res) => {
             { _id: req.params.id, adminId: new mongoose.Types.ObjectId(req.adminId), role: 'employee' },
             updateData,
             { new: true, runValidators: true }
+        );
+        if (!user) return res.status(404).json({ message: 'User not found' });
+        res.json(publicEmployee(user));
+    } catch (error) {
+        const { status, message } = employeeSaveError(error);
+        res.status(status).json({ message });
+    }
+};
+
+// PUT /users/employees/:id/documents (multipart: panCard, aadhaarCard, up to 2
+// each). The admin adds or replaces an employee's PAN/Aadhaar scans; a field
+// that is sent replaces what is on file, one that is not is left alone.
+exports.updateEmployeeDocuments = async (req, res) => {
+    try {
+        if (!mongoose.Types.ObjectId.isValid(req.params.id)) return res.status(404).json({ message: 'User not found' });
+        const set = {};
+        if (req.files?.panCard?.length) set.panCardUrls = req.files.panCard.map(f => f.path);
+        if (req.files?.aadhaarCard?.length) set.aadhaarCardUrls = req.files.aadhaarCard.map(f => f.path);
+        if (!Object.keys(set).length) return res.status(400).json({ message: 'Choose a PAN or Aadhaar photo to upload.' });
+
+        const user = await User.findOneAndUpdate(
+            { _id: req.params.id, adminId: new mongoose.Types.ObjectId(req.adminId), role: 'employee' },
+            { $set: set },
+            { new: true }
         );
         if (!user) return res.status(404).json({ message: 'User not found' });
         res.json(publicEmployee(user));
