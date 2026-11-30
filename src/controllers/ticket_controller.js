@@ -117,7 +117,7 @@ exports.getCorrectionContext = async (req, res) => {
         if (!day) return res.status(400).json({ message: 'Please pick a day.' });
 
         const me = await User.findOne({ _id: req.userId, adminId: req.adminId })
-            .select('shiftId').populate('shiftId', 'name startTime endTime flexibleHours').lean();
+            .select('shiftId').populate('shiftId', 'name startTime endTime flexibleHours countAfterEnd').lean();
         const shift = me?.shiftId || null;
         const occ = occurrenceOnDay(shift, day);
         const row = await findDayRow(req.adminId, req.userId, day);
@@ -153,6 +153,8 @@ exports.getCorrectionContext = async (req, res) => {
                     end: occ.end,
                     // The times are then only the usual hours, not limits.
                     flexibleHours: shift.flexibleHours === true,
+                    // A punch-out may then be later than the shift end.
+                    countAfterEnd: shift.countAfterEnd === true && shift.flexibleHours !== true,
                 }
                 : null,
             pendingPunchIn: pending.some((p) => p.requestedPunchIn),

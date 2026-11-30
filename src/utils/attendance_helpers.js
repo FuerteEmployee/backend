@@ -215,6 +215,13 @@ const istShiftOccurrence = (shift, refDate) => {
  */
 const isFlexibleShift = (shift) => shift?.flexibleHours === true;
 
+/**
+ * Does this shift count worked time after its end (but not before its start)?
+ * Only an explicit `true`, and never together with flexible hours, which
+ * already counts both ends.
+ */
+const countsAfterShiftEnd = (shift) => shift?.countAfterEnd === true && !isFlexibleShift(shift);
+
 /** "HH:MM" in IST, for displaying a cutoff back to the employee. */
 const istHHMM = (date) => {
   const s = new Date(new Date(date).getTime() + IST_OFFSET_MS);
@@ -548,4 +555,4 @@ const parseDeviceTimestamp = (raw, now = new Date(), offsetMinutes = 0) => {
   return parsed;
 };
 
-module.exports = { isFlexibleShift, isHalfDayLateArrival, DAY_LABELS, isWeeklyOff, toLocalDateKey, parseIstWallClock, isLatePunchIn, determineHalfDayStatus, stripGradingRemarks, istStartOfDay, istEndOfDay, istDateKey, istCalendarDate, istMonthRange, istTimeOnDate, istShiftOccurrence, istMinutesOfDay, istSecondsOfMinute, istHHMM, roundPunchTime, applyPunchRounding, parseDeviceTimestamp, MAX_TAP_DRIFT_MS };
+module.exports = { isFlexibleShift, countsAfterShiftEnd, isHalfDayLateArrival, DAY_LABELS, isWeeklyOff, toLocalDateKey, parseIstWallClock, isLatePunchIn, determineHalfDayStatus, stripGradingRemarks, istStartOfDay, istEndOfDay, istDateKey, istCalendarDate, istMonthRange, istTimeOnDate, istShiftOccurrence, istMinutesOfDay, istSecondsOfMinute, istHHMM, roundPunchTime, applyPunchRounding, parseDeviceTimestamp, MAX_TAP_DRIFT_MS };

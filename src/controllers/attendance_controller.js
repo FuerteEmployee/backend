@@ -1417,7 +1417,7 @@ exports.getReports = async (req, res) => {
                 populate: [
                     // The grading fields ride along so `grading` below can be
                     // computed from the same shift the server grades with.
-                    { path: 'shiftId', select: 'name startTime endTime halfDayLatePunchInMin halfDayEarlyPunchOutMin halfDayMinHours halfDayLateAfterMin fullDayMins flexibleHours lunch workDays' },
+                    { path: 'shiftId', select: 'name startTime endTime halfDayLatePunchInMin halfDayEarlyPunchOutMin halfDayMinHours halfDayLateAfterMin fullDayMins flexibleHours countAfterEnd lunch workDays' },
                     { path: 'branchId', select: 'branchName city' },
                 ],
             }).lean(),
