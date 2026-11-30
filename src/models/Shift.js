@@ -33,6 +33,14 @@ const ShiftSchema = new mongoose.Schema({
     // punch-out is closed. Ayush, Oct 2026: arrives 09:30, stays to 18:30 to
     // make up the time, and everything after 18:00 was thrown away.
     flexibleHours: { type: Boolean, default: false },
+    // Count time after the shift ends (Fuerte, 30 Nov 2026). Off by default,
+    // so every shift counts exactly as before. On: a session is credited from
+    // the shift START (an early arrival is still not counted) to the real
+    // punch-out, so 09:00-18:36 on a 09:30-18:30 shift counts 09:30-18:36.
+    // Unlike flexibleHours, Late marking, the Full Day bar and the shift times
+    // are unchanged. A session the 04:00 job closed still stops at the end.
+    // Ignored when flexibleHours is on (that already counts everything).
+    countAfterEnd: { type: Boolean, default: false },
     // Pay overtime to people on this shift (the company's Settings > Attendance
     // overtime rule). On by default, so every shift pays exactly as before.
     // Switch it off for a flexible shift whose long days only make up time:

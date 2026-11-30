@@ -174,6 +174,11 @@ function readShiftInput(body = {}, { partial = false } = {}) {
         data.countOvertime = body.countOvertime;
     }
 
+    if (has('countAfterEnd')) {
+        if (typeof body.countAfterEnd !== 'boolean') return { error: 'Choose whether time after the shift end counts.' };
+        data.countAfterEnd = body.countAfterEnd;
+    }
+
     if (has('workDays')) {
         if (body.workDays === null) {
             data.workDays = null; // no override: the company's work days apply

@@ -27,7 +27,7 @@
 // ─────────────────────────────────────────────────────────────────────────────
 
 // attendance_helpers has no requires of its own, so this stays acyclic.
-const { istShiftOccurrence, isFlexibleShift } = require('./attendance_helpers');
+const { istShiftOccurrence, isFlexibleShift, countsAfterShiftEnd } = require('./attendance_helpers');
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -248,10 +248,15 @@ function sessionCreditInterval(session, attendance, shift) {
         return [inMs, outMs];
     }
 
+    // "Count time after shift end": the start is still fenced (arriving early
+    // earns nothing), the end is the real punch-out. Same two exceptions as
+    // flexible: bad data (out before in) and a session the 04:00 job closed.
+    const keepRealEnd = countsAfterShiftEnd(shift) && outMs >= inMs && session.closeReason !== 'shift_end';
+
     const { startMs, endMs } = shiftWindow(attendance, shift, allSessions(attendance));
     if (outMs < inMs) outMs += DAY_MS; // ran past midnight
     if (startMs !== null) inMs = Math.max(inMs, startMs);
-    if (endMs !== null) outMs = Math.min(outMs, endMs);
+    if (endMs !== null && !keepRealEnd) outMs = Math.min(outMs, endMs);
     return [inMs, Math.max(inMs, outMs)];
 }
 

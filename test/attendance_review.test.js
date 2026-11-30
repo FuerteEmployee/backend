@@ -1907,6 +1907,83 @@ section('GPS-off penalty');
     });
 }
 
+// ── Count time after shift end (Shift.countAfterEnd): start fenced, end real ──
+section('count time after shift end');
+{
+    const { countsAfterShiftEnd } = require('../src/utils/attendance_helpers');
+    const { correctionProblem } = require('../src/utils/punch_correction');
+    // Fuerte's two shifts in production (30 Nov 2026).
+    const MORNING = { startTime: '09:30', endTime: '18:30', halfDayLatePunchInMin: 5, halfDayEarlyPunchOutMin: 5, lunch: { mode: 'fixed_duration', durationMins: 60 } };
+    const KRINA = { startTime: '09:30', endTime: '18:00', halfDayLatePunchInMin: 5, halfDayEarlyPunchOutMin: 5, lunch: { mode: 'fixed_duration', durationMins: 30 } };
+    const AE = (s) => ({ ...s, countAfterEnd: true });
+    const CO = { attendance: { minLunch: 60, lateGrace: 15, earlyGrace: 5, halfDayRules: { method: 'both', bothLogic: 'or', cutoffTime: '09:35', minHours: 8, deductLunch: true } } };
+    const H = (ms) => Math.round(ms / 60000);
+    const day = (sessions, extra = {}) => {
+        const s = sessions.map(([a, b, c, d]) => ({ punchIn: new Date(T(a, b)), punchOut: new Date(T(c, d)), ...extra }));
+        return { date: new Date(SEP16_IST_MIDNIGHT), punchIn: s[0].punchIn, punchOut: s[s.length - 1].punchOut, shifts: s };
+    };
+    const mins = (att, shift) => H(computeWorkedMs(att, shift, CO));
+
+    test('only a real true switches it on, and never together with flexible hours', () => {
+        assert.equal(countsAfterShiftEnd(AE(MORNING)), true);
+        assert.equal(countsAfterShiftEnd(MORNING), false);
+        assert.equal(countsAfterShiftEnd({ ...MORNING, countAfterEnd: 'true' }), false);
+        assert.equal(countsAfterShiftEnd({ ...AE(MORNING), flexibleHours: true }), false);
+        assert.equal(countsAfterShiftEnd(null), false);
+    });
+
+    test('in 09:00, out 18:36 on Morning: counted from 09:30 to 18:36 (8h06m), the fixed rule caps at 8h', () => {
+        const att = day([[9, 0, 18, 36]]);
+        assert.equal(mins(att, MORNING), 8 * 60);
+        assert.equal(mins(att, AE(MORNING)), 8 * 60 + 6);
+    });
+
+    test('Krina 28 Nov (09:23-18:37 on krinamam): 8h37m instead of 8h', () => {
+        const att = day([[9, 23, 18, 37]]);
+        assert.equal(mins(att, KRINA), 8 * 60);
+        assert.equal(mins(att, AE(KRINA)), 8 * 60 + 37);
+    });
+
+    test('arriving early still earns nothing; leaving at the end is unchanged', () => {
+        assert.equal(mins(day([[7, 0, 18, 30]]), AE(MORNING)), 8 * 60);
+        assert.equal(mins(day([[9, 30, 17, 0]]), AE(MORNING)), mins(day([[9, 30, 17, 0]]), MORNING));
+    });
+
+    test('Late is still marked from the shift start', () => {
+        for (const [h, m] of [[9, 30], [9, 40], [11, 0]]) {
+            assert.equal(isLatePunchIn(new Date(T(h, m)), AE(MORNING), CO), isLatePunchIn(new Date(T(h, m)), MORNING, CO));
+        }
+        assert.equal(isLatePunchIn(new Date(T(11, 0)), AE(MORNING), CO), true);
+    });
+
+    test('Full Day bar unchanged; staying late can make up a late arrival', () => {
+        assert.equal(requiredWorkMs(AE(MORNING), CO, new Date(T(12, 0))), requiredWorkMs(MORNING, CO, new Date(T(12, 0))));
+        const att = day([[10, 30, 19, 30]]); // 10:30-19:30 minus 1 h lunch = 8 h
+        assert.equal(gradeDay(att, MORNING, CO), 'half-day'); // 7 h counted
+        assert.equal(gradeDay(att, AE(MORNING), CO), 'present');
+    });
+
+    test('a session the 04:00 job closed still stops at the shift end', () => {
+        const att = day([[9, 30, 20, 0]], { closeReason: 'shift_end' });
+        assert.equal(mins(att, AE(MORNING)), 8 * 60);
+    });
+
+    test('bad data (punch-out stored before punch-in) is never extra time', () => {
+        const att = { date: new Date(SEP16_IST_MIDNIGHT), punchIn: new Date(T(18, 0)), punchOut: new Date(T(9, 0)), shifts: [{ punchIn: new Date(T(18, 0)), punchOut: new Date(T(9, 0)) }] };
+        assert.ok(computeWorkedMs(att, AE(MORNING), CO) <= computeWorkedMs(att, MORNING, CO));
+    });
+
+    test('forgot-to-punch-out: 19:00 allowed when time after the end counts, refused otherwise; next day refused', () => {
+        const att = { date: new Date(SEP16_IST_MIDNIGHT), punchIn: new Date(T(9, 30)), shifts: [{ punchIn: new Date(T(9, 30)) }] };
+        const now = new Date(T(23, 59) + 2 * 24 * 3600000);
+        const ask = (h, m, shift) => correctionProblem({ field: 'punchOut', requested: new Date(T(h, m)), attendance: att, shift, now });
+        assert.equal(ask(19, 0, AE(MORNING)), null);
+        assert.match(ask(19, 0, MORNING), /shift ends/);
+        assert.equal(ask(18, 0, AE(MORNING)), null);
+        assert.match(String(ask(24 + 1, 0, AE(MORNING))), /same day/);
+    });
+}
+
 (async () => {
     for (const t of asyncTests) {
         try {

@@ -1,4 +1,4 @@
-const { istStartOfDay, istEndOfDay, istDateKey, istTimeOnDate, parseIstWallClock, isFlexibleShift } = require('./attendance_helpers');
+const { istStartOfDay, istEndOfDay, istDateKey, istTimeOnDate, parseIstWallClock, isFlexibleShift, countsAfterShiftEnd } = require('./attendance_helpers');
 const { LATE_OUT_MARGIN_MS, FLEX_LATE_OUT_MS } = require('./working_day');
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -174,13 +174,15 @@ function correctionProblem({ field, requested, attendance, shift, now }) {
         if (lunchBack && lunchBack.getTime() > after.getTime() && requested.getTime() <= lunchBack.getTime()) {
             return `Please pick a time after your lunch break ended (${fmt12(lunchBack)}).`;
         }
-        if (occ && requested.getTime() > occ.end.getTime()) {
+        // A shift that counts time after its end takes a punch-out after it too.
+        const afterEnd = countsAfterShiftEnd(shift);
+        if (occ && !afterEnd && requested.getTime() > occ.end.getTime()) {
             return `Your shift ends at ${fmt12(occ.end)}. You cannot ask for a punch-out after that.`;
         }
         // correctionDayEnd: a flexible NIGHT shift's day still runs past midnight,
         // and past its usual end by the same margin a late punch-out gets.
-        const lastOnDay = flexible ? correctionDayEnd(attendance.date, shift, LATE_OUT_MARGIN_MS) : istEndOfDay(attendance.date);
-        if (!occ && requested.getTime() > lastOnDay.getTime()) {
+        const lastOnDay = (flexible || afterEnd) ? correctionDayEnd(attendance.date, shift, LATE_OUT_MARGIN_MS) : istEndOfDay(attendance.date);
+        if ((!occ || afterEnd) && requested.getTime() > lastOnDay.getTime()) {
             return 'Please pick a time on the same day.';
         }
         const recOut = recordedPunchOut(attendance);
