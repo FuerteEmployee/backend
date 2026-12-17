@@ -23,6 +23,7 @@ const { isFrozenTenant, sendFrozen } = require('../utils/frozen_tenants');
 const { lateArrival } = require('../utils/late_arrival');
 const { rebuildAfterAppPunch } = require('../utils/tap_ingest');
 const { checkPunchFace } = require('../utils/punch_face_check');
+const { isBlankPhoto } = require('../utils/blank_photo');
 const { recordIpLocation } = require('../utils/ip_tracking');
 
 // A day field the person just set in the app is theirs, not a reading of a
@@ -112,6 +113,17 @@ async function resolvePunchPhoto(req, photo, action) {
             ok: false,
             status: 400,
             message: `A photo is required to ${action}. Please allow camera access and try again.`,
+        };
+    }
+
+    // A camera that had not started yet sends an all-black frame (22 of 252
+    // Fuerte punch photos in December 2026). Refused before anything is stored.
+    if (isBlankPhoto(photo)) {
+        return {
+            ok: false,
+            status: 400,
+            retryable: true,
+            message: 'Your photo came out completely black, so this punch was not recorded. Wait until you see your face on the screen, make sure nothing covers the camera, and take the photo again.',
         };
     }
 

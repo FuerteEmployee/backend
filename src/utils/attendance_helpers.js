@@ -173,6 +173,19 @@ const istMinutesOfDay = (date) => {
 const istSecondsOfMinute = (date) => new Date(new Date(date).getTime() + IST_OFFSET_MS).getUTCSeconds();
 
 /**
+ * The arrival as the employee sees it: seconds dropped. Every lateness test
+ * compares this against its cut-off, so a punch shown as "09:35" is judged as
+ * 09:35 and Late starts at 09:36:00 (owner, 2026-12-17). Before, 09:35:12 was
+ * Late while the app and the panel both displayed "09:35"; admins were moving
+ * such punch-ins back to 09:35:00 by hand. IST offset is whole minutes, so
+ * truncating the UTC instant truncates the IST clock too.
+ */
+const arrivalMinute = (date) => {
+  const t = new Date(date).getTime();
+  return new Date(t - (((t % 60000) + 60000) % 60000));
+};
+
+/**
  * The start and end instants of the shift OCCURRENCE that `refDate` belongs to.
  *
  * For a day shift this is simply start and end on refDate's own IST day. An
@@ -260,13 +273,14 @@ const isLatePunchIn = (punchInDate, shift, settings) => {
     : istTimeOnDate(shift.startTime, punchInDate, graceMinutes);
   if (!shiftTime) return false;
 
-  return new Date(punchInDate) > shiftTime;
+  return arrivalMinute(punchInDate) > shiftTime;
 };
 
 /**
  * Did the arrival pass the shift's "this much late is a Half Day" line?
- * Strictly after start + halfDayLateAfterMin (exactly 1h late is still on the
- * line, 1h00m01s is over it). False when the rule is off or there is no start.
+ * Strictly after start + halfDayLateAfterMin, counted in whole minutes like
+ * isLatePunchIn (60 min late, seconds included, is still on the line; 61 min is
+ * over it). False when the rule is off or there is no start.
  */
 const isHalfDayLateArrival = (punchInDate, shift) => {
   const limit = Number(shift?.halfDayLateAfterMin);
@@ -276,7 +290,7 @@ const isHalfDayLateArrival = (punchInDate, shift) => {
   const cutoff = occ
     ? new Date(occ.start.getTime() + limit * 60 * 1000)
     : istTimeOnDate(shift.startTime, punchInDate, limit);
-  return !!cutoff && new Date(punchInDate) > cutoff;
+  return !!cutoff && arrivalMinute(punchInDate) > cutoff;
 };
 
 /**
@@ -369,7 +383,7 @@ const determineHalfDayStatus = ({ punchIn, punchOut, totalWorkMs, lunchInTime, l
         const lateCutoff = inOcc
           ? new Date(inOcc.start.getTime() + shift.halfDayLatePunchInMin * 60 * 1000)
           : istTimeOnDate(shift.startTime, punchIn, shift.halfDayLatePunchInMin);
-        if (lateCutoff && new Date(punchIn) > lateCutoff) {
+        if (lateCutoff && arrivalMinute(punchIn) > lateCutoff) {
           remarkParts.push(`Late punch-in for shift (after ${istHHMM(lateCutoff)})`);
         }
       }
@@ -394,15 +408,12 @@ const determineHalfDayStatus = ({ punchIn, punchOut, totalWorkMs, lunchInTime, l
     const hdCutoff = hdr.cutoffTime || '09:35';
     const hdMinHours = hdr.minHours != null ? hdr.minHours : (settings?.attendance?.halfDayHours ?? 4);
 
-    // Time-based: punch-in strictly after cutoffTime = late arrival.
-    // Grace rule: 09:35:00 is still on time; 09:35:01 is late.
+    // Time-based: punch-in in a minute after cutoffTime = late arrival.
+    // Seconds are ignored like isLatePunchIn: 09:35:59 is on time, 09:36 is late.
     let isLateArrival = false;
     if (punchIn) {
       const [cutH, cutM] = hdCutoff.split(':').map(Number);
-      const piMins = istMinutesOfDay(punchIn);
-      const piSecs = istSecondsOfMinute(punchIn);
-      const cutMins = cutH * 60 + cutM;
-      isLateArrival = piMins > cutMins || (piMins === cutMins && piSecs > 0);
+      isLateArrival = istMinutesOfDay(punchIn) > cutH * 60 + cutM;
     }
 
     // Duration-based: net hours below minimum = short day.

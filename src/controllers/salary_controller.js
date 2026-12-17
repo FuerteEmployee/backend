@@ -12,6 +12,7 @@ const { isWeeklyOff, istDateKey, istCalendarDate, istMonthRange, toLocalDateKey 
 const { runEngine, applyRounding, validateSalary, buildLeaveMap } = require('../utils/payroll_engine');
 const { withEmployeeLock } = require('../utils/employee_lock');
 const { workedMsForPay } = require('../utils/shift_status');
+const { offDayWorkExtra } = require('../utils/off_day_pay');
 const { syncGpsPenalties, approvedPenaltyTotal } = require('../utils/gps_penalty');
 
 const pad2 = (n) => String(n).padStart(2, '0');
@@ -261,6 +262,18 @@ exports.computeSalary = async (adminId, emp, month, year, advanceDeductionAmount
         attendanceMap.set(istDateKey(rec.date), rec);
     });
 
+    // Extra pay for a worked weekly off / holiday comes from the shift
+    // (utils/off_day_pay.js). Some recalc callers pass a bare shift id, or a
+    // shift populated with a field list that leaves this one out: read it.
+    let offDayShift = emp.shiftId;
+    if (offDayShift && (offDayShift.offDayWorkExtra === undefined)) {
+        const sid = offDayShift._id || offDayShift;
+        offDayShift = mongoose.Types.ObjectId.isValid(String(sid))
+            ? await require('../models/Shift').findOne({ _id: sid, adminId }).select('offDayWorkExtra').lean()
+            : null;
+    }
+    const offDayExtra = offDayWorkExtra(offDayShift);
+
     let holidayWorkDays = 0;
     let weeklyOffCount = 0;
     let festivalCount = 0;
@@ -296,7 +309,8 @@ exports.computeSalary = async (adminId, emp, month, year, advanceDeductionAmount
         const isOff = isWeeklyOff(dayName, d, weeklyHolidays, settings?.attendance?.workDays, emp?.shiftId?.workDays);
         const attendance = attendanceMap.get(dateStr);
         if (isFestival || isOff) {
-            if (attendance && (attendance.status === 'present' || attendance.status === 'late')) {
+            // WFH on an off day is work too (it used to earn nothing extra).
+            if (attendance && ['present', 'late', 'wfh'].includes(attendance.status)) {
                 holidayWorkDays += 1;
             } else if (attendance && attendance.status === 'half-day') {
                 holidayWorkDays += 0.5;
@@ -377,7 +391,7 @@ exports.computeSalary = async (adminId, emp, month, year, advanceDeductionAmount
     }).length;
 
     const totalDaysInWindow = calcUpToDay_legacy - startDay + 1;
-    const payableDays = normalWorkingAttendance + festivalCount + weeklyOffCount + (holidayWorkDays * 2) + leavePaidDays;
+    const payableDays = normalWorkingAttendance + festivalCount + weeklyOffCount + (holidayWorkDays * offDayExtra) + leavePaidDays;
     const employmentType = emp.employmentType || 'monthly';
     let earnedBase = 0;
     let payTypeRemark = '';

@@ -474,9 +474,46 @@ test('punch at 08:00:00 IST -> NOT late (grace boundary is inclusive)', () => {
     assert.equal(isLatePunchIn(punchIn, SHIFT_0745, SETTINGS_15), false);
 });
 
-test('punch at 08:00:01 IST -> LATE', () => {
+// Seconds are ignored (owner, 2026-12-17): the app shows minutes only, so an
+// arrival the employee sees as "08:00" must not be Late. Late starts at 08:01:00.
+test('punch at 08:00:01 IST -> NOT late (seconds ignored)', () => {
     const punchIn = new Date(Date.UTC(2026, 8, 10, 2, 30, 1)); // 08:00:01 IST
+    assert.equal(isLatePunchIn(punchIn, SHIFT_0745, SETTINGS_15), false);
+});
+
+test('punch at 08:00:59 IST -> NOT late (still the 08:00 minute)', () => {
+    const punchIn = new Date(Date.UTC(2026, 8, 10, 2, 30, 59, 999)); // 08:00:59.999 IST
+    assert.equal(isLatePunchIn(punchIn, SHIFT_0745, SETTINGS_15), false);
+});
+
+test('punch at 08:01:00 IST -> LATE', () => {
+    const punchIn = new Date(Date.UTC(2026, 8, 10, 2, 31, 0)); // 08:01:00 IST
     assert.equal(isLatePunchIn(punchIn, SHIFT_0745, SETTINGS_15), true);
+});
+
+test('Fuerte Morning 09:30 + 5 min: 09:35:46 on time, 09:36:00 late (shift grace)', () => {
+    const MORNING = { startTime: '09:30', endTime: '18:30', halfDayLatePunchInMin: 5, halfDayEarlyPunchOutMin: 5 };
+    const at = (h, m, s) => new Date(Date.UTC(2026, 11, 15, h - 5, m - 30, s)); // IST -> UTC
+    assert.equal(isLatePunchIn(at(9, 35, 0), MORNING, SETTINGS_15), false);
+    assert.equal(isLatePunchIn(at(9, 35, 46), MORNING, SETTINGS_15), false);
+    assert.equal(isLatePunchIn(at(9, 36, 0), MORNING, SETTINGS_15), true);
+});
+
+test('half-day-late line also ignores seconds: 10:30:40 on the line, 10:31 over', () => {
+    const { isHalfDayLateArrival } = require('../src/utils/attendance_helpers');
+    const S = { startTime: '09:30', endTime: '18:30', halfDayLateAfterMin: 60 };
+    const at = (h, m, s) => new Date(Date.UTC(2026, 11, 15, h - 5, m - 30, s));
+    assert.equal(isHalfDayLateArrival(at(10, 30, 40), S), false);
+    assert.equal(isHalfDayLateArrival(at(10, 31, 0), S), true);
+});
+
+test('company cut-off (no shift grace) ignores seconds: 09:35:30 not late, 09:36 late', () => {
+    const { determineHalfDayStatus: grade } = require('../src/utils/attendance_helpers');
+    const SET = { attendance: { halfDayRules: { method: 'timeBased', cutoffTime: '09:35' } } };
+    const at = (h, m, s) => new Date(Date.UTC(2026, 11, 15, h - 5, m - 30, s));
+    const day = (pin) => ({ punchIn: pin, punchOut: at(18, 30, 0), totalWorkMs: 8 * 3600e3, shift: null });
+    assert.equal(grade(day(at(9, 35, 30)), SET).status, 'present');
+    assert.equal(grade(day(at(9, 36, 0)), SET).status, 'half-day');
 });
 
 test('punch at 07:30 IST (early) -> NOT late', () => {
@@ -1981,6 +2018,38 @@ section('count time after shift end');
         assert.match(ask(19, 0, MORNING), /shift ends/);
         assert.equal(ask(18, 0, AE(MORNING)), null);
         assert.match(String(ask(24 + 1, 0, AE(MORNING))), /same day/);
+    });
+}
+
+section('Blank (black) punch selfie is refused');
+{
+    const jpegjs = require('jpeg-js');
+    const { isBlankPhoto } = require('../src/utils/blank_photo');
+    // Builds a 320x240 JPEG data URL; paint(x, y) returns grey level 0..255.
+    const photo = (paint) => {
+        const w = 320, h = 240, data = Buffer.alloc(w * h * 4);
+        for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+            const v = paint(x, y), i = (y * w + x) * 4;
+            data[i] = data[i + 1] = data[i + 2] = v; data[i + 3] = 255;
+        }
+        return 'data:image/jpeg;base64,' + jpegjs.encode({ data, width: w, height: h }, 60).data.toString('base64');
+    };
+    test('all-black frame (camera not started) is blank', () => {
+        assert.equal(isBlankPhoto(photo(() => 0)), true);
+    });
+    test('near-black sensor noise is still blank', () => {
+        assert.equal(isBlankPhoto(photo((x, y) => (x * 7 + y * 13) % 9)), true);
+    });
+    test('dark room with a lit face/light is NOT blank', () => {
+        assert.equal(isBlankPhoto(photo((x, y) => (x > 120 && x < 200 && y > 60 && y < 160 ? 60 : 4))), false);
+    });
+    test('ordinary photo is NOT blank', () => {
+        assert.equal(isBlankPhoto(photo((x, y) => 80 + ((x + y) % 120))), false);
+    });
+    test('non-JPEG or unreadable photo is let through, never refused on a guess', () => {
+        assert.equal(isBlankPhoto('data:image/png;base64,iVBORw0KGgo='), false);
+        assert.equal(isBlankPhoto('data:image/jpeg;base64,AAAA'), false);
+        assert.equal(isBlankPhoto(null), false);
     });
 }
 

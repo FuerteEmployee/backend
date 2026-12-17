@@ -1,4 +1,5 @@
 const Shift = require('../models/Shift');
+const { MAX_OFF_DAY_WORK_EXTRA } = require('../utils/off_day_pay');
 const User = require('../models/User');
 const Settings = require('../models/Settings');
 const { getPlanLimit } = require('../utils/plan_limits');
@@ -167,6 +168,15 @@ function readShiftInput(body = {}, { partial = false } = {}) {
         // here changes how every day on the shift is paid.
         if (typeof body.flexibleHours !== 'boolean') return { error: 'Choose whether this shift has flexible hours.' };
         data.flexibleHours = body.flexibleHours;
+    }
+
+    if (has('offDayWorkExtra')) {
+        const raw = body.offDayWorkExtra;
+        const v = typeof raw === 'string' && raw.trim() !== '' ? Number(raw.trim()) : raw;
+        if (typeof v !== 'number' || !Number.isFinite(v) || v < 0 || v > MAX_OFF_DAY_WORK_EXTRA || Math.round(v * 2) !== v * 2) {
+            return { error: `Extra pay for working on a weekly off must be 0, 0.5, 1, 1.5, 2, 2.5 or ${MAX_OFF_DAY_WORK_EXTRA} days.` };
+        }
+        data.offDayWorkExtra = v;
     }
 
     if (has('countOvertime')) {
