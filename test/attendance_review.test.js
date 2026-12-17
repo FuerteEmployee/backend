@@ -2053,6 +2053,29 @@ section('Blank (black) punch selfie is refused');
     });
 }
 
+
+// ── Close-only scheduler (CLOSE_ONLY_AT): the new server closes forgotten ──
+// punch-outs before the frozen server's 04:00 job, and runs nothing else.
+{
+    const { schedulerPlan } = require('../src/jobs/scheduler');
+    test('scheduler on: every job, CLOSE_ONLY_AT ignored', () => {
+        assert.deepEqual(schedulerPlan({}), { mode: 'all' });
+        assert.deepEqual(schedulerPlan({ DISABLE_SCHEDULER: 'false', CLOSE_ONLY_AT: '03:30' }), { mode: 'all' });
+    });
+    test('scheduler off and no CLOSE_ONLY_AT: nothing (developer machines)', () => {
+        assert.deepEqual(schedulerPlan({ DISABLE_SCHEDULER: 'true' }), { mode: 'none' });
+        assert.deepEqual(schedulerPlan({ DISABLE_SCHEDULER: 'TRUE', CLOSE_ONLY_AT: '  ' }), { mode: 'none' });
+    });
+    test('scheduler off + CLOSE_ONLY_AT=03:30: only the close job, at 03:30 IST', () => {
+        assert.deepEqual(schedulerPlan({ DISABLE_SCHEDULER: 'true', CLOSE_ONLY_AT: '03:30' }), { mode: 'close-only', at: '03:30', cron: '30 3 * * *' });
+        assert.deepEqual(schedulerPlan({ DISABLE_SCHEDULER: 'true', CLOSE_ONLY_AT: '3:05' }), { mode: 'close-only', at: '03:05', cron: '5 3 * * *' });
+    });
+    test('a bad CLOSE_ONLY_AT runs nothing and says so, never a guessed time', () => {
+        for (const bad of ['25:00', '03:60', '0330', 'soon', '03:30:00', '-1:10']) {
+            assert.deepEqual(schedulerPlan({ DISABLE_SCHEDULER: 'true', CLOSE_ONLY_AT: bad }), { mode: 'none', invalid: bad }, bad);
+        }
+    });
+}
 (async () => {
     for (const t of asyncTests) {
         try {
