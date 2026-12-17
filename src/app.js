@@ -54,6 +54,10 @@ app.use(
 // exceeded the 100kb default, so allow room for full-resolution photos.
 app.use(express.json({ limit: "5mb" }));
 
+// Who changed what, from which device: every admin-panel write and admin sign-in.
+// Runs before the routers so it can read a record before the handler changes it.
+app.use(require("./middleware/activity_log").activityLog);
+
 
 // Mount routers
 app.use("/api/users", require("./routes/user_routes"));
@@ -88,6 +92,7 @@ app.use("/api/regularizations", require("./routes/regularization_routes"));
 app.use("/api/superadmin", require("./routes/superadmin_routes"));
 app.use("/api/cron", require("./routes/cron_routes"));
 app.use("/api/client", require("./routes/client_routes"));
+app.use("/api/activity", require("./routes/activity_routes"));
 app.use("/api/app", require("./routes/app_release_routes"));
 
 // Over-the-air bundle downloads. Served straight off disk because they are

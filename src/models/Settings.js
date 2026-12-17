@@ -295,6 +295,14 @@ const SettingsSchema = new mongoose.Schema({
         allowSensitiveEdits: { type: Boolean, default: false },
     },
 
+    // Activity log (models/ActivityLog.js). Written only through
+    // PUT /api/activity/config, which is the company owner's alone.
+    audit: {
+        // Ask each admin/sub-admin device for its location while the panel is
+        // open, so changes carry where they were made. Off unless switched on.
+        askAdminLocation: { type: Boolean, default: false },
+    },
+
     leadFields: [{
         key: { type: String, required: true },
         label: { type: String, required: true },

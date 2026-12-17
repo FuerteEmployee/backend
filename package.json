@@ -13,6 +13,7 @@
   "license": "ISC",
   "dependencies": {
     "@google/generative-ai": "^0.24.1",
+    "@ip-location-db/asn-mmdb": "2.3.2026061719",
     "@ip-location-db/dbip-city-mmdb": "2.3.2026060513",
     "axios": "^1.15.2",
     "bcrypt": "^6.0.0",

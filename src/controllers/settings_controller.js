@@ -36,7 +36,7 @@ function flattenForSet(obj, prefix = '') {
  * The rest stop a body from re-pointing the document at another tenant or
  * smuggling an update operator through the spread below.
  */
-const PROTECTED_ROOTS = ['adminId', '_id', '__v', 'createdAt', 'updatedAt', 'attendance.geofenceAutoPunchOut'];
+const PROTECTED_ROOTS = ['adminId', '_id', '__v', 'createdAt', 'updatedAt', 'attendance.geofenceAutoPunchOut', 'audit'];
 
 function isWritablePath(path) {
     if (path.startsWith('$') || path.includes('.$')) return false;
