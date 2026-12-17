@@ -20,6 +20,7 @@ const { describeDevice } = require('../utils/device_info');
 const { diffRecords } = require('../utils/activity_diff');
 const { clientIp } = require('../utils/client_ip');
 const { istStartOfDay, istEndOfDay, istDateKey } = require('../utils/attendance_helpers');
+const { isFrozenTenant } = require('../utils/frozen_tenants');
 
 const PANEL_ROLES = new Set(['admin', 'subadmin', 'superadmin']);
 const WRITE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
@@ -211,6 +212,8 @@ async function names(doc, modelName) {
 }
 
 async function write(entry) {
+    // A frozen company is promised that this code writes nothing for it.
+    if (isFrozenTenant(entry.adminId)) return;
     const ActivityLog = model('ActivityLog') || require('../models/ActivityLog');
     await ActivityLog.create(entry);
 }
