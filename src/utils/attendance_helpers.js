@@ -29,6 +29,33 @@ const isWeeklyOff = (dayName, dateDay, weeklyHolidays, globalWorkDays, shiftWork
 };
 
 /**
+ * The weekly offs that applied on one calendar day (dateKey = YYYY-MM-DD).
+ *
+ * `User.weeklyHolidays` is the CURRENT pattern. When an employee's weekly off
+ * changes from a given date, the old pattern is kept in
+ * `User.weeklyHolidaysHistory` as { until: 'YYYY-MM-DD', weeklyHolidays }:
+ * valid for every day BEFORE `until`. So moving someone's off day from Sunday
+ * to Friday from 18 Dec does not turn their earlier Sundays into absences or
+ * their earlier Fridays into paid off-days when a month is recalculated.
+ * A day before several `until`s takes the entry with the earliest one.
+ * An entry's empty list means what an empty `weeklyHolidays` means: the
+ * shift's work days, then the company's (see isWeeklyOff).
+ */
+const DATE_KEY_RE = /^\d{4}-\d{2}-\d{2}$/;
+const weeklyHolidaysOn = (user, dateKey) => {
+  const current = (user && user.weeklyHolidays) || [];
+  const history = user && user.weeklyHolidaysHistory;
+  if (!Array.isArray(history) || history.length === 0) return current;
+  if (typeof dateKey !== 'string' || !DATE_KEY_RE.test(dateKey)) return current;
+  let best = null;
+  for (const h of history) {
+    if (!h || typeof h.until !== 'string' || !DATE_KEY_RE.test(h.until)) continue;
+    if (dateKey < h.until && (!best || h.until < best.until)) best = h;
+  }
+  return best ? (best.weeklyHolidays || []) : current;
+};
+
+/**
  * Local-time YYYY-MM-DD key. Using toISOString() keys days in UTC, which on an
  * IST (UTC+5:30) server rolls near-midnight timestamps to the wrong day and
  * misaligns attendance vs the day-by-day classification window. Always key days
@@ -363,7 +390,8 @@ const determineHalfDayStatus = ({ punchIn, punchOut, totalWorkMs, lunchInTime, l
     } else {
       isHalfDay = netWorkMs < requiredMs;
       if (isHalfDay) {
-        const fmt = (ms) => `${Math.floor(ms / 3600000)}h ${String(Math.round((ms % 3600000) / 60000)).padStart(2, '0')}m`;
+        // Whole minutes first: rounding the minutes on their own turned 3h59m30s into "3h 60m".
+        const fmt = (ms) => { const m = Math.floor(ms / 60000); return `${Math.floor(m / 60)}h ${String(m % 60).padStart(2, '0')}m`; };
         remarkParts.push(`Short hours for shift (${fmt(netWorkMs)} of ${fmt(requiredMs)})`);
       }
 
@@ -566,4 +594,4 @@ const parseDeviceTimestamp = (raw, now = new Date(), offsetMinutes = 0) => {
   return parsed;
 };
 
-module.exports = { isFlexibleShift, countsAfterShiftEnd, isHalfDayLateArrival, DAY_LABELS, isWeeklyOff, toLocalDateKey, parseIstWallClock, isLatePunchIn, determineHalfDayStatus, stripGradingRemarks, istStartOfDay, istEndOfDay, istDateKey, istCalendarDate, istMonthRange, istTimeOnDate, istShiftOccurrence, istMinutesOfDay, istSecondsOfMinute, istHHMM, roundPunchTime, applyPunchRounding, parseDeviceTimestamp, MAX_TAP_DRIFT_MS };
+module.exports = { isFlexibleShift, countsAfterShiftEnd, isHalfDayLateArrival, DAY_LABELS, isWeeklyOff, weeklyHolidaysOn, toLocalDateKey, parseIstWallClock, isLatePunchIn, determineHalfDayStatus, stripGradingRemarks, istStartOfDay, istEndOfDay, istDateKey, istCalendarDate, istMonthRange, istTimeOnDate, istShiftOccurrence, istMinutesOfDay, istSecondsOfMinute, istHHMM, roundPunchTime, applyPunchRounding, parseDeviceTimestamp, MAX_TAP_DRIFT_MS };

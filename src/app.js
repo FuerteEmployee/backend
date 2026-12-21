@@ -58,6 +58,9 @@ app.use(express.json({ limit: "5mb" }));
 // Runs before the routers so it can read a record before the handler changes it.
 app.use(require("./middleware/activity_log").activityLog);
 
+// Salary, bank and PAN/Aadhaar a company admin chose to hide from a sub-admin.
+app.use(require("./middleware/confidential_mask").confidentialMask);
+
 
 // Mount routers
 app.use("/api/users", require("./routes/user_routes"));

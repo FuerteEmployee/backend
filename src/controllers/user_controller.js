@@ -1,4 +1,13 @@
 const User = require('../models/User');
+const { hiddenGroups, sanitizeHideConfidential, stripHiddenWrites } = require('../utils/confidential');
+const { readInternshipFields } = require('../utils/internship');
+// A joining date as the form sends it ('YYYY-MM-DD' or a timestamp) -> IST day key.
+const joinKeyFor = (v) => {
+    if (!v) return null;
+    if (typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v)) return v;
+    const d = new Date(v);
+    return Number.isNaN(d.getTime()) ? null : require('../utils/attendance_helpers').istDateKey(d);
+};
 const Branch = require('../models/Branch');
 const Department = require('../models/Department');
 const Shift = require('../models/Shift');
@@ -464,6 +473,7 @@ exports.verifyOtp = async (req, res) => {
             email,
             token,
             permissions: user.role === 'subadmin' ? (user.permissions || {}) : undefined,
+            hideConfidential: user.role === 'subadmin' ? (user.hideConfidential || { pay: false, bank: false, ids: false }) : undefined,
         });
     } catch (error) {
         console.error("Verify OTP Error:", error);
@@ -947,8 +957,11 @@ exports.getCoworkers = async (req, res) => {
 // holding a token could then sign in as it. Sub-admins have their own
 // admin-only route (/admin-users); nothing here may create or edit one.
 const PROTECTED_USER_FIELDS = [
-    '_id', 'role', 'adminId', 'permissions', 'otp', 'otpExpiry', 'activeToken',
+    '_id', 'role', 'adminId', 'permissions', 'hideConfidential', 'otp', 'otpExpiry', 'activeToken',
     'botlensEmail', 'botlensPassword', 'botlensPasswordEnc', 'lastPingRequestedAt',
+    // Earlier weekly-off patterns (payroll reads them for past days); written
+    // only by a deliberate data change, never by the employee form.
+    'weeklyHolidaysHistory',
     // Bookkeeping, and the admin-account fields that mean nothing on an
     // employee. No form sends them; accepting them only lets a request
     // backdate a record or flip a flag nothing reads.
@@ -1085,8 +1098,11 @@ exports.getEmployeeUsage = async (req, res) => {
 
 exports.createUser = async (req, res) => {
     try {
+        const createBody = stripProtectedFields({ ...req.body });
+        // A sub-admin kept from salary/bank/ID details may not set them either.
+        stripHiddenWrites(createBody, hiddenGroups(req.currentUser));
         const userData = {
-            ...stripProtectedFields({ ...req.body }),
+            ...createBody,
             role: 'employee',
             adminId: new mongoose.Types.ObjectId(req.adminId),
         };
@@ -1120,6 +1136,12 @@ exports.createUser = async (req, res) => {
 
         const refError = await checkTenantRefs(userData, req.adminId);
         if (refError) return res.status(400).json({ message: refError });
+
+        // Intern + the last day of the internship (utils/internship.js).
+        const internship = readInternshipFields(userData, null, joinKeyFor(userData.joiningDate));
+        if (internship.error) return res.status(400).json({ message: internship.error });
+        delete userData.isIntern; delete userData.internshipEndDate;
+        Object.assign(userData, internship.set);
 
         // Explicit duplicate-phone guard — don't rely solely on the DB unique
         // index, since a phone can be shared across different adminId tenants
@@ -1184,6 +1206,10 @@ exports.updateUser = async (req, res) => {
         // form -- bank account, PAN, Aadhaar, salary -- and it was being
         // written to the server log on every save.
         const updateData = stripProtectedFields({ ...req.body });
+        // The edit form sends back what it was shown: for a sub-admin kept
+        // from salary/bank/ID details that is "******", which must neither be
+        // stored nor overwrite the real value.
+        stripHiddenWrites(updateData, hiddenGroups(req.currentUser));
         
         // Clean up empty strings for ObjectId fields
         ['shiftId', 'departmentId', 'branchId'].forEach(field => {
@@ -1218,6 +1244,16 @@ exports.updateUser = async (req, res) => {
 
         const refError = await checkTenantRefs(updateData, req.adminId);
         if (refError) return res.status(400).json({ message: refError });
+
+        if (updateData.isIntern !== undefined || updateData.internshipEndDate !== undefined) {
+            const current = mongoose.Types.ObjectId.isValid(req.params.id)
+                ? await User.findOne({ _id: req.params.id, adminId: req.adminId, role: 'employee' }).select('isIntern internshipEndDate joiningDate').lean()
+                : null;
+            const internship = readInternshipFields(updateData, current, joinKeyFor(updateData.joiningDate ?? current?.joiningDate));
+            if (internship.error) return res.status(400).json({ message: internship.error });
+            delete updateData.isIntern; delete updateData.internshipEndDate;
+            Object.assign(updateData, internship.set);
+        }
 
         // Clear any stale deactivation reason once the account is reactivated
         if (updateData.status === 'active') {
@@ -1260,6 +1296,9 @@ exports.updateUser = async (req, res) => {
 exports.updateEmployeeDocuments = async (req, res) => {
     try {
         if (!mongoose.Types.ObjectId.isValid(req.params.id)) return res.status(404).json({ message: 'User not found' });
+        if (hiddenGroups(req.currentUser)?.ids) {
+            return res.status(403).json({ message: 'PAN and Aadhaar are hidden for your account. Ask your company admin to upload them.' });
+        }
         const set = {};
         if (req.files?.panCard?.length) set.panCardUrls = req.files.panCard.map(f => f.path);
         if (req.files?.aadhaarCard?.length) set.aadhaarCardUrls = req.files.aadhaarCard.map(f => f.path);
@@ -1328,7 +1367,7 @@ function validateSubadminName(name) {
 
 // What an admin needs to see about a sub-admin -- and nothing a list must
 // never carry (tokens, OTPs, BOTLens credentials).
-const SUBADMIN_FIELDS = '_id name phone role isActive permissions createdAt updatedAt';
+const SUBADMIN_FIELDS = '_id name phone role isActive permissions hideConfidential createdAt updatedAt';
 
 exports.getAdminUsers = async (req, res) => {
     try {
@@ -1353,6 +1392,8 @@ exports.createAdminUser = async (req, res) => {
         if (!PHONE_RE.test(phone)) return res.status(400).json({ message: 'Please enter a 10-digit mobile number.' });
         const perms = sanitizePermissions(permissions);
         if (perms === null) return res.status(400).json({ message: 'Page permissions could not be read. Please try again.' });
+        const hidden = sanitizeHideConfidential(req.body?.hideConfidential);
+        if (hidden === null) return res.status(400).json({ message: 'Hidden details could not be read. Please try again.' });
 
         // Phones are the login ID across every tenant and role, so a number
         // that already belongs to an employee, an admin or anyone else is
@@ -1365,6 +1406,7 @@ exports.createAdminUser = async (req, res) => {
             role: 'subadmin',
             adminId: req.adminId,
             permissions: perms || buildDefaultPermissions(),
+            ...(hidden ? { hideConfidential: hidden } : {}),
         });
         res.status(201).json(await User.findById(user._id).select(SUBADMIN_FIELDS));
     } catch (error) {
@@ -1390,6 +1432,11 @@ exports.updateAdminUser = async (req, res) => {
             const perms = sanitizePermissions(permissions);
             if (perms === null) return res.status(400).json({ message: 'Page permissions could not be read. Please try again.' });
             update.permissions = perms;
+        }
+        if (req.body?.hideConfidential !== undefined) {
+            const hidden = sanitizeHideConfidential(req.body.hideConfidential);
+            if (hidden === null) return res.status(400).json({ message: 'Hidden details could not be read. Please try again.' });
+            update.hideConfidential = hidden;
         }
         if (isActive !== undefined) {
             if (typeof isActive !== 'boolean') return res.status(400).json({ message: 'Status must be active or inactive.' });

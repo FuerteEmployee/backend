@@ -2076,6 +2076,130 @@ section('Blank (black) punch selfie is refused');
         }
     });
 }
+// ── Weekly off changed from a date: earlier days keep the old pattern ───────
+// Fuerte, 18 Dec 2026: Vijay moved from Sunday off to Friday off. A month
+// recalculated after the change must still treat 1-17 Dec by the Sunday rule.
+{
+    const { weeklyHolidaysOn, isWeeklyOff } = require('../src/utils/attendance_helpers');
+    const SUN = [{ day: 'Sunday', weeks: [] }];
+    const FRI = [{ day: 'Friday', weeks: [] }];
+    const vijay = { weeklyHolidays: FRI, weeklyHolidaysHistory: [{ until: '2026-12-18', weeklyHolidays: SUN }] };
+    const offOn = (u, key) => {
+        const [y, m, d] = key.split('-').map(Number);
+        const dayName = new Date(y, m - 1, d, 12).toLocaleDateString('en-US', { weekday: 'long' });
+        return isWeeklyOff(dayName, d, weeklyHolidaysOn(u, key), ['M', 'T', 'W', 'Th', 'F', 'Sa'], ['M', 'T', 'W', 'Th', 'F', 'Sa']);
+    };
+    test('weekly off history: days before the change use the old pattern', () => {
+        assert.equal(offOn(vijay, '2026-12-13'), true);   // Sunday, old off day
+        assert.equal(offOn(vijay, '2026-12-11'), false);  // Friday, still a working day then
+        assert.equal(offOn(vijay, '2026-12-17'), false);  // Thursday, last day of the old rule
+        assert.equal(offOn(vijay, '2026-11-01'), true);   // a Sunday in an earlier month
+    });
+    test('weekly off history: from the change date the new pattern applies', () => {
+        assert.equal(offOn(vijay, '2026-12-18'), true);   // Friday, first day of the new rule
+        assert.equal(offOn(vijay, '2026-12-20'), false);  // Sunday is now a working day
+        assert.equal(offOn(vijay, '2027-01-01'), true);   // a Friday next year
+    });
+    test('weekly off history: no history means the current pattern everywhere (unchanged behaviour)', () => {
+        const u = { weeklyHolidays: FRI };
+        assert.equal(weeklyHolidaysOn(u, '2020-01-01'), FRI);
+        assert.equal(weeklyHolidaysOn({ weeklyHolidays: FRI, weeklyHolidaysHistory: [] }, '2020-01-01'), FRI);
+        assert.deepEqual(weeklyHolidaysOn({}, '2026-12-01'), []);
+        assert.deepEqual(weeklyHolidaysOn(null, '2026-12-01'), []);
+    });
+    test('weekly off history: several changes, each day takes the earliest period that covers it', () => {
+        const u = {
+            weeklyHolidays: [{ day: 'Monday', weeks: [] }],
+            weeklyHolidaysHistory: [
+                { until: '2027-02-01', weeklyHolidays: FRI },   // 18 Dec .. 31 Jan
+                { until: '2026-12-18', weeklyHolidays: SUN },   // before 18 Dec (order in the array does not matter)
+            ],
+        };
+        assert.equal(weeklyHolidaysOn(u, '2026-12-17'), SUN);
+        assert.equal(weeklyHolidaysOn(u, '2026-12-18'), FRI);
+        assert.equal(weeklyHolidaysOn(u, '2027-01-31'), FRI);
+        assert.equal(weeklyHolidaysOn(u, '2027-02-01')[0].day, 'Monday');
+    });
+    test('weekly off history: an empty old pattern falls back to the shift work days, as an empty current one does', () => {
+        const u = { weeklyHolidays: FRI, weeklyHolidaysHistory: [{ until: '2026-12-18', weeklyHolidays: [] }] };
+        assert.equal(offOn(u, '2026-12-13'), true);   // Sunday not in the shift's work days
+        assert.equal(offOn(u, '2026-12-11'), false);
+    });
+    test('weekly off history: a malformed date or entry never changes the answer', () => {
+        assert.equal(weeklyHolidaysOn(vijay, '13/12/2026'), FRI);
+        assert.equal(weeklyHolidaysOn(vijay, undefined), FRI);
+        const bad = { weeklyHolidays: FRI, weeklyHolidaysHistory: [null, { until: 'soon', weeklyHolidays: SUN }, { weeklyHolidays: SUN }] };
+        assert.equal(weeklyHolidaysOn(bad, '2026-12-13'), FRI);
+    });
+}
+// ── One day checked for payroll (employee page month view) ─────────────────
+// Fuerte's Morning shift as of 20 Dec 2026.
+{
+    const { expectedGrade, dayFlags, payWeight } = require('../src/utils/day_audit');
+    const { determineHalfDayStatus: dhs } = require('../src/utils/attendance_helpers');
+    const at = (hm, day = '2026-12-18') => new Date(`${day}T${hm}:00+05:30`);
+    const MORNING = {
+        name: 'Morning', startTime: '09:30', endTime: '18:30',
+        lunch: { mode: 'from_punches', minMins: 0, maxMins: 120 },
+        fullDayMins: 480, halfDayLatePunchInMin: 5, halfDayEarlyPunchOutMin: 5, halfDayLateAfterMin: 5,
+        countAfterEnd: true,
+    };
+    const day = (inHm, outHm, extra = {}) => ({
+        date: at('00:00'), punchIn: at(inHm), punchOut: outHm ? at(outHm) : null,
+        shifts: [{ punchIn: at(inHm), punchOut: outHm ? at(outHm) : null }], status: 'present', ...extra,
+    });
+
+    test('day audit: a normal full day is present and agrees with the stored row', () => {
+        const rec = day('09:30', '18:30');
+        const e = expectedGrade(rec, MORNING, {});
+        assert.equal(e.status, 'present');
+        assert.equal(e.requiredMs, (480 - 10) * 60000);
+        assert.ok(!dayFlags(rec, [], e).includes('rules_differ'));
+    });
+    test('day audit: an arrival past the half-day line is a half day, and says why', () => {
+        const e = expectedGrade(day('10:30', '18:40'), MORNING, {});
+        assert.equal(e.status, 'half-day');
+        assert.ok(e.reasons.some((r) => /Late arrival over 5 min/.test(r)), e.reasons.join(' / '));
+    });
+    test('day audit: a short day stored as late (full pay) is flagged as differing from the rules', () => {
+        const rec = day('09:31', '15:00', { status: 'late' });
+        const e = expectedGrade(rec, MORNING, {});
+        assert.equal(e.status, 'half-day');
+        assert.ok(dayFlags(rec, [], e).includes('rules_differ'));
+    });
+    test('day audit: an open day has no verdict and is marked open', () => {
+        const rec = day('09:30', null);
+        assert.equal(expectedGrade(rec, MORNING, {}), null);
+        assert.ok(dayFlags(rec, [], null).includes('open'));
+    });
+    test('day audit: no shift means the day cannot be measured', () => {
+        assert.equal(expectedGrade(day('09:30', '18:30'), null, {}).status, 'needs_review');
+    });
+    test('day audit: who closed or changed the day is read from sessions, corrections and events', () => {
+        const rec = day('09:30', '14:30');
+        rec.shifts[0].closeReason = 'auto_geofence';
+        rec.corrections = [{ field: 'punchIn', from: at('10:00'), to: at('09:30') }];
+        const f = dayFlags(rec, [
+            { type: 'punch-in', source: 'admin', closeReason: null },
+            { type: 'punch-out', source: 'system', closeReason: 'shift_end' },
+        ], null);
+        for (const k of ['auto_exit', 'corrected', 'admin_edit', 'closed_at_shift_end']) assert.ok(f.includes(k), k);
+    });
+    test('day audit: pay weight of each status', () => {
+        assert.equal(payWeight('late'), 1);
+        assert.equal(payWeight('wfh'), 1);
+        assert.equal(payWeight('half-day'), 0.5);
+        assert.equal(payWeight('absent'), 0);
+        assert.equal(payWeight(undefined), null);
+    });
+    test('short-hours remark never reads "60m" (3h 59m 40s is 3h 59m)', () => {
+        const r = dhs({
+            punchIn: at('09:30'), punchOut: at('13:30'), totalWorkMs: (4 * 60 - 1) * 60000 + 40000,
+            shift: { ...MORNING, halfDayLateAfterMin: 0 },
+        }, {});
+        assert.ok(/Short hours for shift \(3h 59m of 7h 50m\)/.test(r.remarksAppend), r.remarksAppend);
+    });
+}
 (async () => {
     for (const t of asyncTests) {
         try {

@@ -462,7 +462,10 @@ const approveAdvanceSalary = async (req, res) => {
 
         // Optional partial approval — admin may approve less than requested.
         // Defaults to the full requested amount when not supplied.
-        const approved = parseApprovedAmount(req.body?.approvedAmount, request.amount);
+        // A sub-admin kept from pay amounts approves the amount asked for; the
+        // figure they saw was starred out, so any number sent is not theirs.
+        const payHidden = require('../utils/confidential').hiddenGroups(req.currentUser)?.pay;
+        const approved = parseApprovedAmount(payHidden ? undefined : req.body?.approvedAmount, request.amount);
         if (approved.error) {
             return res.status(400).json({ success: false, message: approved.error });
         }

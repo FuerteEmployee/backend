@@ -1,4 +1,5 @@
 const Salary = require('../models/Salary');
+const { isUnpaidIntern } = require('../utils/internship');
 const AdvanceSalaryRequest = require('../models/AdvanceSalaryRequest');
 const Expense = require('../models/Expense');
 const User = require('../models/User');
@@ -8,7 +9,7 @@ const Settings = require('../models/Settings');
 const Leave = require('../models/Leave');
 const LeaveType = require('../models/LeaveType');
 const mongoose = require('mongoose');
-const { isWeeklyOff, istDateKey, istCalendarDate, istMonthRange, toLocalDateKey } = require('../utils/attendance_helpers');
+const { isWeeklyOff, weeklyHolidaysOn, istDateKey, istCalendarDate, istMonthRange, toLocalDateKey } = require('../utils/attendance_helpers');
 const { runEngine, applyRounding, validateSalary, buildLeaveMap } = require('../utils/payroll_engine');
 const { withEmployeeLock } = require('../utils/employee_lock');
 const { workedMsForPay } = require('../utils/shift_status');
@@ -278,7 +279,9 @@ exports.computeSalary = async (adminId, emp, month, year, advanceDeductionAmount
     let weeklyOffCount = 0;
     let festivalCount = 0;
     let leavePaidDays = 0;
-    const weeklyHolidays = emp.weeklyHolidays || [];
+    // Weekly offs are read per day: a change of off day from a date keeps the
+    // earlier pattern for the days before it (User.weeklyHolidaysHistory).
+    const weeklyHolidays = (dateStr) => weeklyHolidaysOn(emp, dateStr);
 
     const isAbsentLikeLegacy = (dayNum) => {
         const date = new Date(year, month - 1, dayNum);
@@ -297,7 +300,7 @@ exports.computeSalary = async (adminId, emp, month, year, advanceDeductionAmount
         const dateStr = toLocalDateKey(date);
         const dayName = date.toLocaleDateString('en-US', { weekday: 'long' });
         const isFestival = festivalDates.has(dateStr);
-        const isOff = isWeeklyOff(dayName, dayNum, weeklyHolidays, settings?.attendance?.workDays, emp?.shiftId?.workDays);
+        const isOff = isWeeklyOff(dayName, dayNum, weeklyHolidays(dateStr), settings?.attendance?.workDays, emp?.shiftId?.workDays);
         return !isFestival && !isOff;
     };
 
@@ -306,7 +309,7 @@ exports.computeSalary = async (adminId, emp, month, year, advanceDeductionAmount
         const dateStr = toLocalDateKey(date);
         const dayName = date.toLocaleDateString('en-US', { weekday: 'long' });
         const isFestival = festivalDates.has(dateStr);
-        const isOff = isWeeklyOff(dayName, d, weeklyHolidays, settings?.attendance?.workDays, emp?.shiftId?.workDays);
+        const isOff = isWeeklyOff(dayName, d, weeklyHolidays(dateStr), settings?.attendance?.workDays, emp?.shiftId?.workDays);
         const attendance = attendanceMap.get(dateStr);
         if (isFestival || isOff) {
             // WFH on an off day is work too (it used to earn nothing extra).
@@ -363,7 +366,7 @@ exports.computeSalary = async (adminId, emp, month, year, advanceDeductionAmount
         if (festivalDates.has(dateStr)) return sum;
         const recDay = istCalendarDate(rec.date);
         const dayName = recDay.toLocaleDateString('en-US', { weekday: 'long' });
-        const isOff = isWeeklyOff(dayName, recDay.getDate(), weeklyHolidays, settings?.attendance?.workDays, emp?.shiftId?.workDays);
+        const isOff = isWeeklyOff(dayName, recDay.getDate(), weeklyHolidays(dateStr), settings?.attendance?.workDays, emp?.shiftId?.workDays);
         if (isOff) return sum;
         if (rec.status === 'present' || rec.status === 'late' || rec.status === 'wfh') return sum + 1;
         if (rec.status === 'half-day') return sum + 0.5;
@@ -534,6 +537,9 @@ exports.computeSalary = async (adminId, emp, month, year, advanceDeductionAmount
 // this month/year (from an earlier run) are automatically re-applied too, so a
 // later bulk regenerate can't silently drop an already-included recovery.
 exports.calculateAndSaveSalary = async (adminId, emp, month, year, advanceRequestIds = [], expenseIds = []) => {
+    // An unpaid intern has no salary: no Rs 0 row each month (utils/internship.js).
+    // A row that already exists is left exactly as it is.
+    if (isUnpaidIntern(emp)) return null;
     const existing = await Salary.findOne({ adminId, employeeId: emp._id, month, year })
         // `status paidAt paidBy` ride along on the read this function already
         // does -- see the paid-record guard at the findOneAndUpdate below.
@@ -799,6 +805,9 @@ exports.generateSalaryForEmployee = async (req, res) => {
 
         const notEmployed = notEmployedReason(emp, period.month, period.year);
         if (notEmployed) return res.status(400).json({ message: notEmployed });
+        if (isUnpaidIntern(emp)) {
+            return res.status(400).json({ message: `${emp.name || 'This person'} is an unpaid intern, so there is no salary to make. Add a stipend on their profile if they are paid.` });
+        }
 
         const salaryRecord = await exports.calculateAndSaveSalary(
             adminId, emp, period.month, period.year,
@@ -835,6 +844,10 @@ exports.generateSalaries = async (req, res) => {
                 skipped.push({ employeeId: emp._id, name: emp.name, reason: notEmployed });
                 continue;
             }
+            if (isUnpaidIntern(emp)) {
+                skipped.push({ employeeId: emp._id, name: emp.name, reason: `${emp.name || 'This person'} is an unpaid intern.` });
+                continue;
+            }
             try {
                 const salaryRecord = await exports.calculateAndSaveSalary(adminId, emp, month, year);
                 results.push(salaryRecord);
@@ -850,7 +863,9 @@ exports.generateSalaries = async (req, res) => {
         const parts = [`Salary worked out for ${results.length} employee${results.length === 1 ? '' : 's'} for ${monthLabel(month, year)}`];
         if (needsReview.length) parts.push(`${needsReview.length} need${needsReview.length === 1 ? 's' : ''} checking before payment`);
         if (errors.length) parts.push(`${errors.length} could not be worked out`);
-        if (skipped.length) parts.push(`${skipped.length} skipped (joined later)`);
+        const unpaidInterns = skipped.filter((s) => /unpaid intern/.test(s.reason)).length;
+        if (skipped.length - unpaidInterns) parts.push(`${skipped.length - unpaidInterns} skipped (joined later)`);
+        if (unpaidInterns) parts.push(`${unpaidInterns} unpaid intern${unpaidInterns === 1 ? '' : 's'} left out`);
 
         res.status(201).json({
             message: parts.join('. ') + '.',
@@ -938,6 +953,15 @@ exports.updateSalary = async (req, res) => {
         const update = {};
         for (const key of SALARY_EDITABLE_FIELDS) {
             if (body[key] !== undefined) update[key] = body[key];
+        }
+        // A sub-admin kept from pay amounts may still mark a salary paid or
+        // unpaid, but not change a figure (or the remarks, which they were
+        // shown with the amounts starred out).
+        if (require('../utils/confidential').hiddenGroups(req.currentUser)?.pay) {
+            for (const key of Object.keys(update)) if (key !== 'status') delete update[key];
+            if (!Object.keys(update).length) {
+                return res.status(403).json({ message: 'Salary amounts are hidden for your account. Ask your company admin to change them.' });
+            }
         }
 
         // Amounts: plain numbers from ₹0 to ₹1,00,00,000. A negative or absurd

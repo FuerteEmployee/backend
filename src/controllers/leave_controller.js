@@ -6,7 +6,7 @@ const Settings = require('../models/Settings');
 const Salary = require('../models/Salary');
 const mongoose = require('mongoose');
 const { calculateAndSaveSalary } = require('./salary_controller');
-const { isWeeklyOff, toLocalDateKey, istStartOfDay, istEndOfDay, istDateKey } = require('../utils/attendance_helpers');
+const { isWeeklyOff, weeklyHolidaysOn, toLocalDateKey, istStartOfDay, istEndOfDay, istDateKey } = require('../utils/attendance_helpers');
 const { resolveBalancePeriod, computeLeaveBalances } = require('../utils/leave_balance');
 
 // The role on the live user record, not the one baked into a 30-day JWT: someone
@@ -93,7 +93,6 @@ async function countBusinessDays(adminId, employee, startDate, endDate) {
     });
 
     const settings = await Settings.findOne({ adminId }).select('attendance');
-    const weeklyHolidays = employee.weeklyHolidays || [];
     const shiftWorkDays = employee.shiftId?.workDays;
 
     let count = 0;
@@ -104,7 +103,7 @@ async function countBusinessDays(adminId, employee, startDate, endDate) {
         const dateKey = toLocalDateKey(cur);
         const dayName = cur.toLocaleDateString('en-US', { weekday: 'long' });
         const isFestival = festivalDates.has(dateKey);
-        const isOff = isWeeklyOff(dayName, cur.getDate(), weeklyHolidays, settings?.attendance?.workDays, shiftWorkDays);
+        const isOff = isWeeklyOff(dayName, cur.getDate(), weeklyHolidaysOn(employee, dateKey), settings?.attendance?.workDays, shiftWorkDays);
         if (!isFestival && !isOff) count++;
         cur.setDate(cur.getDate() + 1);
         guard++;

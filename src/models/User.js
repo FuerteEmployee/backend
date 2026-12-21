@@ -75,6 +75,10 @@ const UserSchema = new mongoose.Schema({
     dob: { type: Date },
     joiningDate: { type: Date },
     employmentType: { type: String, enum: ['monthly', 'daily', 'hourly'], default: 'monthly' },
+    // Interns (utils/internship.js): the stipend is `salary` (0 = unpaid, no
+    // payslip made); `internshipEndDate` is the LAST day, IST 'YYYY-MM-DD'.
+    isIntern: { type: Boolean, default: false },
+    internshipEndDate: { type: String, default: null },
     leadDeletionPermission: { type: Boolean, default: false },
     
     address: { type: String },
@@ -103,6 +107,20 @@ const UserSchema = new mongoose.Schema({
     weeklyHolidays: [{
         day: { type: String, enum: ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'] },
         weeks: { type: [Number], default: [] } // Empty means all weeks, [1, 3] means 1st and 3rd week
+    }],
+    // Earlier weekly-off patterns, so a change made from a date does not
+    // rewrite the days before it. Each entry applies to every day BEFORE
+    // `until` (YYYY-MM-DD, IST). Read through attendance_helpers.weeklyHolidaysOn.
+    weeklyHolidaysHistory: [{
+        _id: false,
+        until: { type: String, match: /^\d{4}-\d{2}-\d{2}$/ },
+        weeklyHolidays: [{
+            _id: false,
+            day: { type: String, enum: ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'] },
+            weeks: { type: [Number], default: [] }
+        }],
+        changedAt: { type: Date },
+        note: { type: String }
     }],
 
     // Salary Configuration
@@ -162,6 +180,13 @@ const UserSchema = new mongoose.Schema({
     // waiting for its normal interval.
     lastPingRequestedAt: { type: Date, default: null },
     permissions: { type: mongoose.Schema.Types.Mixed, default: null },
+    // Sub-admins only: details the company admin keeps from them even on pages
+    // they may open (utils/confidential.js). Set on the Users page.
+    hideConfidential: {
+        pay: { type: Boolean, default: false },
+        bank: { type: Boolean, default: false },
+        ids: { type: Boolean, default: false },
+    },
     otp: { type: String },
     otpExpiry: { type: Date },
     activeToken: { type: String, default: null },

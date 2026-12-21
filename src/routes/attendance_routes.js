@@ -6,6 +6,7 @@ const {
 } = require('../controllers/attendance_controller');
 const { protect, panelOnly, checkPermission } = require('../middleware/auth.middleware');
 const { checkModuleAccess } = require('../middleware/subscription.middleware');
+const { getEmployeeMonth, getOffDay } = require('../controllers/attendance_audit_controller');
 
 router.use(protect);
 router.use(checkModuleAccess('attendance'));
@@ -30,6 +31,8 @@ router.get('/reports', panelOnly, canView, getReports); // Fetch attendance hist
 router.get('/stats', panelOnly, canView, getStats); // Bundled KPI counts + shift-wise breakdown for the Attendance page
 router.get('/absent-today', panelOnly, canView, getAbsentToday); // Active employees expected today with no graded record
 router.get('/punch-log', panelOnly, canView, getPunchLog); // Every raw device tap for one employee on one day (drives the expandable tap list)
+router.get('/employee-month', panelOnly, canView, getEmployeeMonth); // One employee's month for checking before payroll: every day, flags, requests, decisions, salary
+router.get('/off-day', panelOnly, canView, getOffDay); // Who is on weekly off / holiday / leave on one day (listed, never counted absent)
 
 // NOTE: literal paths above must stay registered before the "/:id" wildcard below.
 router.put('/mark-absent', panelOnly, checkPermission('attendance', 'edit'), markAbsent); // Admin marks an employee absent

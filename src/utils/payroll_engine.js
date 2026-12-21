@@ -12,7 +12,7 @@
 // applied by the caller (salary_controller.computeSalary).
 // ─────────────────────────────────────────────────────────────────────────────
 
-const { isWeeklyOff, toLocalDateKey, istDateKey, istCalendarDate } = require('./attendance_helpers');
+const { isWeeklyOff, weeklyHolidaysOn, toLocalDateKey, istDateKey, istCalendarDate } = require('./attendance_helpers');
 
 // 'needsReview' is a ninth bucket, added so an unmeasurable day still lands in
 // exactly one bucket and the day-sum invariant continues to hold. It carries no
@@ -202,7 +202,6 @@ function classifyMonth({ emp, year, month, asOfDate, attendanceByKey, festivalSe
     if (joinIndex === monthIndex) windowStart = join.getDate();
     else if (joinIndex !== null && joinIndex > monthIndex) windowStart = totalDaysInMonth + 1;
 
-    const weeklyHolidays = emp?.weeklyHolidays || [];
     const days = [];
     let workingDaysInMonth = 0;
 
@@ -211,7 +210,7 @@ function classifyMonth({ emp, year, month, asOfDate, attendanceByKey, festivalSe
         const dateKey = toLocalDateKey(date);
         const dayName = date.toLocaleDateString('en-US', { weekday: 'long' });
         const isHoliday = festivalSet.has(dateKey);
-        const isOff = isWeeklyOff(dayName, d, weeklyHolidays, workDays, emp?.shiftId?.workDays);
+        const isOff = isWeeklyOff(dayName, d, weeklyHolidaysOn(emp, dateKey), workDays, emp?.shiftId?.workDays);
         const isWorkingDay = !isHoliday && !isOff;
         if (isWorkingDay) workingDaysInMonth++;
 

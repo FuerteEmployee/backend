@@ -14,7 +14,7 @@ const { MAX_SESSIONS, allSessions, gradeDay, computeWorkedMs, computeSessionWork
 const { computeSessionGrossMs, syncRootPunchOut, isDayOpen, requiredWorkMs, scheduledLunchMs, resolveGraceMs, dropLateOnFlexible } = require('../utils/shift_status');
 const Leave = require('../models/Leave');
 const { logAttendanceEvent } = require('../utils/attendance_event_logger');
-const { isWeeklyOff, toLocalDateKey, isLatePunchIn, determineHalfDayStatus, stripGradingRemarks, istStartOfDay, istEndOfDay, istDateKey, istMonthRange, istTimeOnDate, applyPunchRounding } = require('../utils/attendance_helpers');
+const { isWeeklyOff, weeklyHolidaysOn, toLocalDateKey, isLatePunchIn, determineHalfDayStatus, stripGradingRemarks, istStartOfDay, istEndOfDay, istDateKey, istMonthRange, istTimeOnDate, applyPunchRounding } = require('../utils/attendance_helpers');
 const { istCalendarDate, parseIstWallClock, istHHMM, isFlexibleShift } = require('../utils/attendance_helpers');
 const { findWorkingDay, FLEX_LATE_OUT_MS } = require('../utils/working_day');
 const { isCompanyTrackingOn } = require('../utils/feature_toggles');
@@ -1867,7 +1867,7 @@ exports.getAbsentToday = async (req, res) => {
         const day = req.query.date ? new Date(req.query.date) : new Date();
         if (Number.isNaN(day.getTime())) return res.status(400).json({ message: 'date must be a date (YYYY-MM-DD)' });
         const { out } = await classifyDay(req.adminId, day);
-        res.json(out.absent.map(({ weeklyHolidays, ...e }) => e));
+        res.json(out.absent.map(({ weeklyHolidays, weeklyHolidaysHistory, ...e }) => e));
     } catch (error) {
         res.status(500).json({ message: error.message });
     }
@@ -2022,7 +2022,6 @@ exports.getEmployeeHistory = async (req, res) => {
             }
         });
 
-        const weeklyHolidays = user?.weeklyHolidays || [];
         const fullHistory = [];
         const summary = {
             present: 0,
@@ -2087,7 +2086,7 @@ exports.getEmployeeHistory = async (req, res) => {
             } else {
                 // Determine missing day status
                 const festivalName = festivalMap.get(dateStr);
-                const dayIsOff = isWeeklyOff(dayName, d, weeklyHolidays, settings?.attendance?.workDays, user?.shiftId?.workDays);
+                const dayIsOff = isWeeklyOff(dayName, d, weeklyHolidaysOn(user, dateStr), settings?.attendance?.workDays, user?.shiftId?.workDays);
                 const leave = leaveMap.get(dateStr);
 
                 let status = 'absent';
