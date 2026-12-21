@@ -167,6 +167,23 @@ function readAnnouncementInput(body, isEdit, now = new Date()) {
             out.closesAt = at;
         }
     }
+    if (has(src, 'showUntil') || !isEdit) {
+        const c = src.showUntil;
+        if (c === null || c === undefined || c === '') {
+            out.showUntil = null;
+        } else {
+            const at = typeof c === 'string' ? new Date(c) : null;
+            if (!at || Number.isNaN(at.getTime())) return { error: 'The "show until" time is not a valid date.' };
+            if (at.getTime() > now.getTime() + 2 * 365 * 864e5) return { error: 'The "show until" time is too far ahead.' };
+            if (at.getTime() <= now.getTime()) return { error: 'The "show until" time has already passed. Pick a later time, or switch the notice off instead.' };
+            out.showUntil = at;
+        }
+    }
+    if (has(src, 'closeWhenAllDone') || !isEdit) {
+        const v = src.closeWhenAllDone === undefined ? false : src.closeWhenAllDone;
+        if (typeof v !== 'boolean') return { error: '"Close when everyone has seen it" must be yes or no.' };
+        out.closeWhenAllDone = v;
+    }
     if (has(src, 'audience') || !isEdit) {
         const { data, error } = readAudience(src.audience);
         if (error) return { error };
@@ -209,6 +226,26 @@ const hasQuestion = (a) => !!a.question?.kind && a.question.kind !== 'none';
 const isOpen = (a, now) => !a.closesAt || new Date(a.closesAt).getTime() > now.getTime();
 
 /**
+ * Whether employees see the notice at all. Off when the admin switched it off
+ * or it closed itself after everyone dealt with it (`active: false`), or when
+ * its "show until" time has passed. Nothing is deleted: the admin still sees
+ * it with its results and can switch it back on.
+ */
+function liveState(a, now = new Date()) {
+    if (a.active === false) return { live: false, reason: a.closedReason || 'manual', at: a.closedAt || null };
+    if (a.showUntil && new Date(a.showUntil).getTime() <= now.getTime()) return { live: false, reason: 'timer', at: a.showUntil };
+    return { live: true, reason: null, at: null };
+}
+
+/** Whether this employee has done what the notice asks: answer, read, or see it. */
+function doneFor(a, r) {
+    if (!r) return false;
+    if (hasQuestion(a)) return !!r.answeredAt;
+    if (a.display?.markAsRead) return !!r.readAt;
+    return !!(r.seenAt || r.readAt || r.answeredAt);
+}
+
+/**
  * Whether the app should pop this notice up for this employee. Only when the
  * admin ticked "show as popup", and only until the employee has done what it
  * asks: answered its open question, tapped "Mark as read", or (with neither)
@@ -216,6 +253,7 @@ const isOpen = (a, now) => !a.closesAt || new Date(a.closesAt).getTime() > now.g
  */
 function isPendingFor(a, r, now = new Date()) {
     if (!a.display?.popup) return false;
+    if (!liveState(a, now).live) return false;
     const question = hasQuestion(a);
     const open = isOpen(a, now);
     const fresh = now.getTime() - new Date(a.createdAt).getTime() <= POPUP_DAYS * 864e5;
@@ -266,7 +304,7 @@ exports.getAnnouncements = async (req, res) => {
 
         if (roleOf(req) === 'employee') {
             const me = await User.findById(req.userId).select(AUDIENCE_FIELDS).lean();
-            const mine = list.filter((a) => inAudience(a, me));
+            const mine = list.filter((a) => liveState(a, now).live && inAudience(a, me));
             const responses = await AnnouncementResponse.find({
                 announcementId: { $in: mine.map((a) => a._id) }, employeeId: req.userId,
             }).lean();
@@ -287,24 +325,58 @@ exports.getAnnouncements = async (req, res) => {
             if (!byPost.has(k)) byPost.set(k, new Map());
             byPost.get(k).set(String(r.employeeId), r);
         }
-        res.json(list.map((a) => {
+        const out = [];
+        for (const a of list) {
             const audience = employees.filter((e) => inAudience(a, e));
             const rows = byPost.get(String(a._id)) || new Map();
-            let seen = 0; let read = 0; let answered = 0;
+            let seen = 0; let read = 0; let answered = 0; let done = 0;
             for (const e of audience) {
                 const r = rows.get(String(e._id));
                 if (!r) continue;
                 if (r.seenAt || r.readAt || r.answeredAt) seen++;
                 if (r.readAt) read++;
                 if (r.answeredAt) answered++;
+                if (doneFor(a, r)) done++;
             }
-            return { ...a, stats: { audience: audience.length, seen, read, answered }, isOpen: isOpen(a, now) };
-        }));
+            let notice = a;
+            // Everyone done (e.g. the last one left the company): close it now.
+            if (a.closeWhenAllDone && liveState(a, now).live && audience.length > 0 && done === audience.length) {
+                // Lost the race to an employee's own close: read what it is now.
+                notice = (await closeAllDone(a, now)) || (await Announcement.findById(a._id).lean()) || a;
+            }
+            out.push({ ...notice, stats: { audience: audience.length, seen, read, answered, done }, isOpen: isOpen(notice, now), state: liveState(notice, now) });
+        }
+        res.json(out);
     } catch (error) {
         console.error('GET Announcements Error:', error);
         res.status(500).json({ message: 'Could not load the notices. Please try again.' });
     }
 };
+
+/** Closes a "close when everyone has seen it" notice; the updated notice, or null. */
+function closeAllDone(a, now = new Date()) {
+    return Announcement.findOneAndUpdate(
+        { _id: a._id, active: { $ne: false } },
+        { $set: { active: false, closedAt: now, closedReason: 'all_done' } },
+        { new: true },
+    ).lean();
+}
+
+// After an employee's seen/read/answer: close the notice if that was the last
+// one it waited for. Never fails the employee's own action.
+async function closeIfAllDone(a) {
+    try {
+        if (!a.closeWhenAllDone || !liveState(a).live) return;
+        const audience = (await activeEmployees(a.adminId)).filter((e) => inAudience(a, e));
+        if (audience.length === 0) return;
+        const rows = await AnnouncementResponse.find({ announcementId: a._id, employeeId: { $in: audience.map((e) => e._id) } })
+            .select('employeeId seenAt readAt answeredAt').lean();
+        const byEmp = new Map(rows.map((r) => [String(r.employeeId), r]));
+        if (audience.every((e) => doneFor(a, byEmp.get(String(e._id))))) await closeAllDone(a);
+    } catch (e) {
+        console.error('Announcement auto-close error:', e);
+    }
+}
 
 exports.addAnnouncement = async (req, res) => {
     if (refuseEmployee(req, res)) return;
@@ -357,11 +429,16 @@ exports.updateAnnouncement = async (req, res) => {
     if (refuseEmployee(req, res)) return;
     try {
         if (!mongoose.isValidObjectId(req.params.id)) return notFound(res);
-        const { data, error } = readAnnouncementInput(req.body, true);
-        if (error) return res.status(400).json({ message: error });
         const adminId = new mongoose.Types.ObjectId(req.adminId);
         const existing = await Announcement.findOne({ _id: req.params.id, adminId }).lean();
         if (!existing) return notFound(res);
+        // The form sends back the "show until" it was shown. One that has
+        // already passed is refused as a NEW value, but sent back unchanged it
+        // is no change at all.
+        const body = { ...(req.body || {}) };
+        if (body.showUntil && existing.showUntil && new Date(body.showUntil).getTime() === new Date(existing.showUntil).getTime()) delete body.showUntil;
+        const { data, error } = readAnnouncementInput(body, true);
+        if (error) return res.status(400).json({ message: error });
         if (data.audience) {
             const ownership = await checkAudienceOwnership(adminId, data.audience);
             if (ownership) return res.status(400).json({ message: ownership });
@@ -398,6 +475,45 @@ exports.deleteAnnouncement = async (req, res) => {
     }
 };
 
+/**
+ * Switch a notice on or off for employees. Switching on also clears what
+ * would close it again at once: a "show until" time already passed, and
+ * "close when everyone has seen it" when everyone already has.
+ */
+exports.setActive = async (req, res) => {
+    if (refuseEmployee(req, res)) return;
+    try {
+        if (!mongoose.isValidObjectId(req.params.id)) return notFound(res);
+        const want = req.body?.active;
+        if (typeof want !== 'boolean') return res.status(400).json({ message: 'Active must be yes or no.' });
+        const adminId = new mongoose.Types.ObjectId(req.adminId);
+        const a = await Announcement.findOne({ _id: req.params.id, adminId }).lean();
+        if (!a) return notFound(res);
+        const now = new Date();
+        const notes = [];
+        let set;
+        if (!want) {
+            set = { active: false, closedAt: now, closedReason: 'manual' };
+        } else {
+            set = { active: true, closedAt: null, closedReason: null };
+            if (a.showUntil && new Date(a.showUntil).getTime() <= now.getTime()) {
+                set.showUntil = null;
+                notes.push('Its "show until" time had passed, so it was removed.');
+            }
+            if (a.closeWhenAllDone) {
+                set.closeWhenAllDone = false;
+                notes.push('"Close when everyone has seen it" was switched off, or it would close again straight away.');
+            }
+        }
+        const announcement = await Announcement.findOneAndUpdate({ _id: a._id, adminId }, { $set: set }, { new: true }).lean();
+        if (!announcement) return notFound(res);
+        res.json({ announcement: { ...announcement, state: liveState(announcement, now) }, notes });
+    } catch (error) {
+        console.error('Announcement Active Error:', error);
+        res.status(500).json({ message: 'Could not change the notice. Please try again.' });
+    }
+};
+
 exports.togglePin = async (req, res) => {
     if (refuseEmployee(req, res)) return;
     try {
@@ -424,6 +540,8 @@ async function noticeForMe(req) {
     const me = await User.findById(req.userId).select(AUDIENCE_FIELDS).lean();
     return inAudience(a, me) ? a : null;
 }
+
+const closedNotice = (res) => res.status(409).json({ message: 'This notice has been closed.' });
 
 // One row per (notice, employee). Written with an update pipeline so a first
 // contact creates the row and a later one only fills what is still empty;
@@ -452,11 +570,13 @@ exports.markSeen = async (req, res) => {
         if (ids.length === 0) return res.json({ seen: 0 });
         const adminId = new mongoose.Types.ObjectId(req.adminId);
         const [list, me] = await Promise.all([
-            Announcement.find({ _id: { $in: ids }, adminId }).select('adminId audience').lean(),
+            Announcement.find({ _id: { $in: ids }, adminId }).select('adminId audience active showUntil closeWhenAllDone question display').lean(),
             User.findById(req.userId).select(AUDIENCE_FIELDS).lean(),
         ]);
-        const mine = list.filter((a) => inAudience(a, me));
+        const now = new Date();
+        const mine = list.filter((a) => liveState(a, now).live && inAudience(a, me));
         for (const a of mine) await upsertResponse(a, req.userId, {});
+        for (const a of mine) await closeIfAllDone(a);
         res.json({ seen: mine.length });
     } catch (error) {
         console.error('Announcement Seen Error:', error);
@@ -468,7 +588,9 @@ exports.markRead = async (req, res) => {
     try {
         const a = await noticeForMe(req);
         if (!a) return notFound(res);
+        if (!liveState(a).live) return closedNotice(res);
         const r = await upsertResponse(a, req.userId, { readAt: { $ifNull: ['$readAt', new Date()] } });
+        await closeIfAllDone(a);
         res.json({ myResponse: myResponse(r), pending: isPendingFor(a, r) });
     } catch (error) {
         console.error('Announcement Read Error:', error);
@@ -503,6 +625,7 @@ exports.respond = async (req, res) => {
     try {
         const a = await noticeForMe(req);
         if (!a) return notFound(res);
+        if (!liveState(a).live) return closedNotice(res);
         if (!hasQuestion(a)) return res.status(400).json({ message: 'This notice has no question to answer.' });
         if (!isOpen(a, new Date())) return res.status(409).json({ message: 'Answers for this notice are closed.' });
         const { data, error } = readAnswer(a.question, req.body);
@@ -525,6 +648,7 @@ exports.respond = async (req, res) => {
             }
             throw e;
         }
+        await closeIfAllDone(a);
         res.json({ myResponse: myResponse(r), pending: isPendingFor(a, r) });
     } catch (error) {
         console.error('Announcement Respond Error:', error);
@@ -586,6 +710,7 @@ exports.getResults = async (req, res) => {
             seen: counted.filter((p) => p.seenAt || p.readAt || p.answeredAt).length,
             read: counted.filter((p) => p.readAt).length,
             answered: counted.filter((p) => p.answeredAt).length,
+            done: counted.filter((p) => doneFor(a, p)).length,
         };
         totals.notAnswered = hasQuestion(a) ? totals.audience - totals.answered : 0;
 
@@ -610,7 +735,7 @@ exports.getResults = async (req, res) => {
         }
 
         res.json({
-            announcement: { ...a, isOpen: isOpen(a, new Date()) },
+            announcement: { ...a, isOpen: isOpen(a, new Date()), state: liveState(a) },
             totals,
             options: optionTotals,
             number,
@@ -623,7 +748,7 @@ exports.getResults = async (req, res) => {
 };
 
 // Exposed for the QA unit checks (qa/admin-festivals-notice/unit.cjs, qa/notices/).
-exports._test = { readAnnouncementInput, readAnswer, inAudience, isPendingFor, questionChangeRefusal, TITLE_MAX, CONTENT_MAX };
+exports._test = { readAnnouncementInput, readAnswer, inAudience, isPendingFor, questionChangeRefusal, liveState, doneFor, TITLE_MAX, CONTENT_MAX };
 
 // Same-instant creates queue per company (utils/employee_lock.js serialisePerTenant):
 // the duplicate check above reads then writes, so two requests arriving together

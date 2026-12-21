@@ -38,6 +38,18 @@ const AnnouncementSchema = new mongoose.Schema({
     },
     // After this, answers are refused and the popup stops asking.
     closesAt: { type: Date, default: null },
+    // Whether employees see it at all (board, bell, popup). Switched off by
+    // the admin, or by the notice itself once everyone in its audience has
+    // dealt with it (closeWhenAllDone). A closed notice keeps its results.
+    active: { type: Boolean, default: true },
+    closedAt: { type: Date, default: null },
+    closedReason: { type: String, enum: [null, 'manual', 'all_done'], default: null },
+    // Hidden from employees after this time (null = until switched off).
+    showUntil: { type: Date, default: null },
+    // Close by itself once everyone it is for has seen it / marked it read /
+    // answered (whichever the notice asks for). Someone who joins later then
+    // never gets it.
+    closeWhenAllDone: { type: Boolean, default: false },
     audience: {
         mode: { type: String, enum: ['all', 'branches', 'departments', 'shifts', 'employees'], default: 'all' },
         ids: { type: [mongoose.Schema.Types.ObjectId], default: undefined },
