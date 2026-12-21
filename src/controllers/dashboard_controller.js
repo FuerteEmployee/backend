@@ -1,4 +1,5 @@
 const mongoose = require('mongoose');
+const { internshipState } = require('../utils/internship');
 const User = require('../models/User');
 const Attendance = require('../models/Attendance');
 const Salary = require('../models/Salary');
@@ -9,7 +10,7 @@ const Leave = require('../models/Leave');
 const Regularization = require('../models/Regularization');
 const AdvanceSalaryRequest = require('../models/AdvanceSalaryRequest');
 const { computeSalary } = require('./salary_controller');
-const { istStartOfDay, istEndOfDay, istDateKey, istMonthRange } = require('../utils/attendance_helpers');
+const { istStartOfDay, istEndOfDay, istDateKey, istMonthRange, weeklyHolidaysOn } = require('../utils/attendance_helpers');
 const { classifyDays, classifyCurrentDay } = require('../utils/day_classification');
 const { getTenantFeatureToggles } = require('../utils/feature_toggles');
 
@@ -346,6 +347,7 @@ exports.getSummary = async (req, res) => {
             recentEmployees,
             pendingTickets,
             departmentHeadcount,
+            interns,
         ] = await Promise.all([
             User.countDocuments({ adminId, role: 'employee' }),
             User.countDocuments({ adminId, role: 'employee', status: 'active' }),
@@ -375,7 +377,19 @@ exports.getSummary = async (req, res) => {
                     .lean()
                 : skip([]),
             getDepartmentHeadcount(adminId),
+            visible.employees
+                ? User.find({ adminId, role: 'employee', status: 'active', isIntern: true }).select('name internshipEndDate salary isIntern').lean()
+                : skip([]),
         ]);
+
+        // Internships that end within two weeks or have ended while the person
+        // is still active: the admin decides (extend, make permanent, switch off).
+        const realToday = istDateKey(new Date());
+        const internships = interns
+            .map((u) => ({ u, s: internshipState(u, realToday) }))
+            .filter(({ s }) => s && (s.ended || s.endingSoon || !s.endKey))
+            .map(({ u, s }) => ({ _id: u._id, name: u.name, endDate: s.endKey, daysLeft: s.daysLeft, ended: s.ended, unpaid: s.unpaid }))
+            .sort((a, b) => (a.daysLeft ?? -9999) - (b.daysLeft ?? -9999));
 
         const totalSalary = visible.salary ? salaryRows.reduce((sum, r) => sum + (Number(r.totalSalary) || 0), 0) : null;
 
@@ -419,7 +433,9 @@ exports.getSummary = async (req, res) => {
                 tickets: pendingTicketCount,
                 advances: pendingAdvances,
                 expenses: pendingExpenses,
+                internships: visible.employees ? internships.length : null,
             },
+            internships,
             recentEmployees: recentEmployees.map(toRecentEmployee),
             pendingTickets: pendingTickets.map(toPendingTicket),
             attendanceTrend,
@@ -516,11 +532,11 @@ exports.getEmployeeDashboard = async (req, res) => {
                 lastDayToTrack = 0;
             }
             let expectedWorkingDays = 0;
-            const weeklyHolidays = user?.weeklyHolidays || [];
             for (let d = 1; d <= lastDayToTrack; d++) {
                 const date = new Date(year, month - 1, d);
                 const dayName = date.toLocaleDateString('en-US', { weekday: 'long' });
-                const isOff = weeklyHolidays.some(h => h.day === dayName && (h.weeks.length === 0 || h.weeks.includes(Math.ceil(d / 7))));
+                const dayKey = `${year}-${String(month).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+                const isOff = weeklyHolidaysOn(user, dayKey).some(h => h.day === dayName && (h.weeks.length === 0 || h.weeks.includes(Math.ceil(d / 7))));
                 if (!isOff) expectedWorkingDays++;
             }
             absentCount = Math.max(0, expectedWorkingDays - (presentCount + halfDayCount));

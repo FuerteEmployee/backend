@@ -14,7 +14,7 @@ const { MAX_SESSIONS, allSessions, gradeDay, computeWorkedMs, computeSessionWork
 const { computeSessionGrossMs, syncRootPunchOut, isDayOpen, requiredWorkMs, scheduledLunchMs, resolveGraceMs, dropLateOnFlexible } = require('../utils/shift_status');
 const Leave = require('../models/Leave');
 const { logAttendanceEvent } = require('../utils/attendance_event_logger');
-const { isWeeklyOff, toLocalDateKey, isLatePunchIn, determineHalfDayStatus, stripGradingRemarks, istStartOfDay, istEndOfDay, istDateKey, istMonthRange, istTimeOnDate, applyPunchRounding } = require('../utils/attendance_helpers');
+const { isWeeklyOff, weeklyHolidaysOn, toLocalDateKey, isLatePunchIn, determineHalfDayStatus, stripGradingRemarks, istStartOfDay, istEndOfDay, istDateKey, istMonthRange, istTimeOnDate, applyPunchRounding } = require('../utils/attendance_helpers');
 const { istCalendarDate, parseIstWallClock, istHHMM, isFlexibleShift } = require('../utils/attendance_helpers');
 const { findWorkingDay, FLEX_LATE_OUT_MS } = require('../utils/working_day');
 const { isCompanyTrackingOn } = require('../utils/feature_toggles');
@@ -23,6 +23,7 @@ const { isFrozenTenant, sendFrozen } = require('../utils/frozen_tenants');
 const { lateArrival } = require('../utils/late_arrival');
 const { rebuildAfterAppPunch } = require('../utils/tap_ingest');
 const { checkPunchFace } = require('../utils/punch_face_check');
+const { isBlankPhoto } = require('../utils/blank_photo');
 const { recordIpLocation } = require('../utils/ip_tracking');
 
 // A day field the person just set in the app is theirs, not a reading of a
@@ -112,6 +113,17 @@ async function resolvePunchPhoto(req, photo, action) {
             ok: false,
             status: 400,
             message: `A photo is required to ${action}. Please allow camera access and try again.`,
+        };
+    }
+
+    // A camera that had not started yet sends an all-black frame (22 of 252
+    // Fuerte punch photos in December 2026). Refused before anything is stored.
+    if (isBlankPhoto(photo)) {
+        return {
+            ok: false,
+            status: 400,
+            retryable: true,
+            message: 'Your photo came out completely black, so this punch was not recorded. Wait until you see your face on the screen, make sure nothing covers the camera, and take the photo again.',
         };
     }
 
@@ -1855,7 +1867,7 @@ exports.getAbsentToday = async (req, res) => {
         const day = req.query.date ? new Date(req.query.date) : new Date();
         if (Number.isNaN(day.getTime())) return res.status(400).json({ message: 'date must be a date (YYYY-MM-DD)' });
         const { out } = await classifyDay(req.adminId, day);
-        res.json(out.absent.map(({ weeklyHolidays, ...e }) => e));
+        res.json(out.absent.map(({ weeklyHolidays, weeklyHolidaysHistory, ...e }) => e));
     } catch (error) {
         res.status(500).json({ message: error.message });
     }
@@ -2010,7 +2022,6 @@ exports.getEmployeeHistory = async (req, res) => {
             }
         });
 
-        const weeklyHolidays = user?.weeklyHolidays || [];
         const fullHistory = [];
         const summary = {
             present: 0,
@@ -2075,7 +2086,7 @@ exports.getEmployeeHistory = async (req, res) => {
             } else {
                 // Determine missing day status
                 const festivalName = festivalMap.get(dateStr);
-                const dayIsOff = isWeeklyOff(dayName, d, weeklyHolidays, settings?.attendance?.workDays, user?.shiftId?.workDays);
+                const dayIsOff = isWeeklyOff(dayName, d, weeklyHolidaysOn(user, dateStr), settings?.attendance?.workDays, user?.shiftId?.workDays);
                 const leave = leaveMap.get(dateStr);
 
                 let status = 'absent';

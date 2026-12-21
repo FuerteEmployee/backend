@@ -4,7 +4,7 @@ dns.setServers(["8.8.8.8", "1.1.1.1"]);
 
 const connectDB = require("./config/db");
 const app = require("./app");
-const { startScheduler } = require("./jobs/scheduler");
+const { startScheduler, schedulerPlan, startCloseOnly } = require("./jobs/scheduler");
 
 if (process.env.NODE_ENV !== 'production' || !process.env.VERCEL) {
     const PORT = process.env.PORT || 5000;
@@ -29,10 +29,16 @@ if (process.env.NODE_ENV !== 'production' || !process.env.VERCEL) {
                 // staging would do that a second time, concurrently with the
                 // real server and possibly from half-edited code. Set it in any
                 // .env that is not the machine that owns the deployment.
-                if (String(process.env.DISABLE_SCHEDULER).toLowerCase() === 'true') {
-                    console.log('[scheduler] disabled via DISABLE_SCHEDULER -- no jobs registered');
-                } else {
+                // CLOSE_ONLY_AT (with DISABLE_SCHEDULER) runs just the
+                // forgotten-punch close; see schedulerPlan in jobs/scheduler.js.
+                const plan = schedulerPlan(process.env);
+                if (plan.mode === 'all') {
                     startScheduler();
+                } else if (plan.mode === 'close-only') {
+                    startCloseOnly(plan);
+                } else {
+                    if (plan.invalid) console.error(`[scheduler] CLOSE_ONLY_AT="${plan.invalid}" is not a time (HH:MM); the close job is NOT running`);
+                    console.log('[scheduler] disabled via DISABLE_SCHEDULER -- no jobs registered');
                 }
             })
             .catch(err => {

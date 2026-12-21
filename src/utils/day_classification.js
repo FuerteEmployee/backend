@@ -6,7 +6,7 @@ const Settings = require('../models/Settings');
 const Regularization = require('../models/Regularization');
 const Shift = require('../models/Shift');
 require('../models/Branch'); // populated below; registered here so the util stands alone
-const { isWeeklyOff, istStartOfDay, istEndOfDay, istDateKey, istCalendarDate, istShiftOccurrence } = require('./attendance_helpers');
+const { isWeeklyOff, weeklyHolidaysOn, istStartOfDay, istEndOfDay, istDateKey, istCalendarDate, istShiftOccurrence } = require('./attendance_helpers');
 const { workDayStart, lateOutDayStart } = require('./working_day');
 
 // Moved here from attendance_controller.js (2026-09-26) so the admin dashboard
@@ -74,7 +74,7 @@ async function classifyDays(adminId, whens, { fromJoiningDate = false } = {}) {
 
     const [employees, records, leaves, festivals, settings, pendingRegularizations] = await Promise.all([
         User.find({ adminId, role: 'employee', status: 'active' })
-            .select(fromJoiningDate ? 'name phone shiftId branchId weeklyHolidays joiningDate' : 'name phone shiftId branchId weeklyHolidays')
+            .select(fromJoiningDate ? 'name phone shiftId branchId weeklyHolidays weeklyHolidaysHistory joiningDate' : 'name phone shiftId branchId weeklyHolidays weeklyHolidaysHistory')
             .populate('shiftId', 'name workDays')
             .populate('branchId', 'branchName')
             .lean(),
@@ -131,7 +131,7 @@ async function classifyDays(adminId, whens, { fromJoiningDate = false } = {}) {
             if (leave) { out.onLeave.push({ ...e, leavePortion: leave.dayPortion || 'full' }); continue; }
             if (rec && rec.status === 'absent') { out.absent.push(e); continue; }
             if (holiday) { out.holiday.push(e); continue; }
-            const off = isWeeklyOff(dayName, cal.getDate(), e.weeklyHolidays, settings?.attendance?.workDays, e.shiftId?.workDays);
+            const off = isWeeklyOff(dayName, cal.getDate(), weeklyHolidaysOn(e, dayKey), settings?.attendance?.workDays, e.shiftId?.workDays);
             if (off) { out.weeklyOff.push(e); continue; }
             out.absent.push(e);
         }

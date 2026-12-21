@@ -47,6 +47,9 @@ const ShiftSchema = new mongoose.Schema({
     // with every minute counted, 06:30-22:00 six days a week could add ~169 h
     // of overtime a month under the 45 h/week cap.
     countOvertime: { type: Boolean, default: true },
+    // Extra days paid for working a weekly off or holiday, on top of the paid
+    // rest day itself (utils/off_day_pay.js). 1 = a worked Sunday pays 2 days.
+    offDayWorkExtra: { type: Number, default: 1, min: 0, max: 3 },
     // Per-shift working-days override. null/unset = no override, falls back to
     // the employee's own weeklyHolidays, then the tenant-wide
     // settings.attendance.workDays default (see isWeeklyOff).
