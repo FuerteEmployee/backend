@@ -976,8 +976,34 @@ test('correction: punch-in must be earlier than recorded and not before the shif
     assert.match(ask(10, 15), /before your punch-in/);
     assert.match(ask(9, 0), /shift starts at 9:30 AM/);
     assert.equal(ask(6, 0, null), null);                  // no shift, no bound
-    assert.match(pc.correctionProblem({ field: 'punchIn', requested: pcAt(2026, 9, 26, 9, 30), attendance: dayRow({}), shift: DAY_SHIFT, now }), /no punch-in on this day/);
-    assert.match(pc.correctionProblem({ field: 'punchIn', requested: pcAt(2026, 9, 26, 9, 30), attendance: null, shift: DAY_SHIFT, now }), /ask your admin/);
+    assert.match(pc.correctionProblem({ field: 'punchIn', requested: pcAt(2026, 9, 26, 9, 30), attendance: dayRow({}), shift: DAY_SHIFT, now }), /press Punch In first/);
+    assert.match(pc.correctionProblem({ field: 'punchIn', requested: pcAt(2026, 9, 26, 9, 30), attendance: null, day: pcAt(2026, 9, 26, 0, 0), shift: DAY_SHIFT, now }), /press Punch In first/);
+});
+
+test('correction: never punched in -- allowed once the shift is over, with both times', () => {
+    const day = pcAt(2026, 9, 26, 0, 0);
+    const T = (h, m, d = 26) => pcAt(2026, 9, d, h, m);
+    const ask = (inn, out, { now = T(19, 0), shift = DAY_SHIFT, attendance = null } = {}) =>
+        pc.correctionProblem({ field: 'punchIn', requested: inn, requestedOut: out, attendance, day, shift, now });
+    assert.equal(ask(T(9, 30), T(18, 30)), null);
+    assert.equal(ask(T(9, 30), T(18, 30), { attendance: dayRow({ status: 'absent' }) }), null); // marked absent
+    assert.equal(ask(T(9, 30), T(18, 30), { now: T(18, 30) }), null);                         // the very end
+    assert.match(ask(T(9, 30), T(12, 0), { now: T(15, 0) }), /press Punch In first/);          // still running
+    assert.match(ask(T(9, 30), null), /time you left/);
+    assert.match(ask(T(9, 0), T(18, 30)), /shift starts at 9:30 AM/);
+    assert.match(ask(T(9, 30), T(18, 45)), /shift ends at 6:30 PM/);
+    assert.match(ask(T(14, 0), T(13, 0)), /must be after/);
+    assert.equal(ask(T(9, 30), T(18, 45), { shift: { ...DAY_SHIFT, countAfterEnd: true } }), null);
+    // Flexible, or no shift: Punch In stays open all day, so only once the day is over.
+    for (const shift of [{ ...DAY_SHIFT, flexibleHours: true }, null]) {
+        assert.match(ask(T(8, 0), T(18, 0), { shift }), /press Punch In first/);
+        assert.equal(ask(T(8, 0), T(20, 0), { shift, now: T(10, 0, 27) }), null);
+    }
+    // A night shift is over the next morning.
+    assert.match(ask(T(22, 0), T(5, 0, 27), { shift: NIGHT_SHIFT, now: T(5, 30, 27) }), /press Punch In first/);
+    assert.equal(ask(T(22, 0), T(6, 0, 27), { shift: NIGHT_SHIFT, now: T(7, 0, 27) }), null);
+    // A forgotten punch-out on such a day points at the right choice.
+    assert.match(pc.correctionProblem({ field: 'punchOut', requested: T(18, 30), attendance: null, day, shift: DAY_SHIFT, now: T(19, 0) }), /Forgot to punch in/);
 });
 
 test('correction: punch-out after punch-in, not future, not past shift end', () => {
