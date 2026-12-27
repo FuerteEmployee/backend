@@ -127,6 +127,71 @@ function windowProblem(day, now, windowDays) {
 }
 
 /**
+ * Is the shift filed under `day` finished, so a punch-in can no longer be made
+ * for it? A flexible shift (or none) has no fixed end: its day must be over.
+ */
+function isDayOver(day, shift, now) {
+    const occ = isFlexibleShift(shift) ? null : occurrenceOnDay(shift, day);
+    const end = occ ? occ.end : correctionDayEnd(day, shift);
+    return now.getTime() >= end.getTime();
+}
+
+/** Why a punch-out at `out` is too late for this day, or null. */
+function tooLateProblem(out, day, shift) {
+    const flexible = isFlexibleShift(shift);
+    const occ = flexible ? null : occurrenceOnDay(shift, day);
+    // A shift that counts time after its end takes a punch-out after it too.
+    const afterEnd = countsAfterShiftEnd(shift);
+    if (occ && !afterEnd && out.getTime() > occ.end.getTime()) {
+        return `Your shift ends at ${fmt12(occ.end)}. You cannot ask for a punch-out after that.`;
+    }
+    // correctionDayEnd: a flexible NIGHT shift's day still runs past midnight,
+    // and past its usual end by the same margin a late punch-out gets.
+    const lastOnDay = (flexible || afterEnd) ? correctionDayEnd(day, shift, LATE_OUT_MARGIN_MS) : istEndOfDay(day);
+    if ((!occ || afterEnd) && out.getTime() > lastOnDay.getTime()) {
+        return 'Please pick a time on the same day.';
+    }
+    return null;
+}
+
+/**
+ * "I came to work and never punched in", asked once the shift is over and
+ * Punch In is closed. There is nothing recorded to correct, so the request has
+ * to describe the whole day: a punch-in alone would be approved into an open
+ * day that never closes and pays nothing. While the shift is still running the
+ * employee can simply punch in, then ask for the earlier time.
+ */
+function missingDayProblem({ requested, requestedOut, day, shift, now }) {
+    if (!isDayOver(day, shift, now)) {
+        return 'You have not punched in yet. Please press Punch In first, then ask here for the right time.';
+    }
+    const tooEarly = arrivalTooEarlyProblem(requested, day, shift);
+    if (tooEarly) return tooEarly;
+    if (!(requestedOut instanceof Date) || Number.isNaN(requestedOut.getTime())) {
+        return 'Please also pick the time you left.';
+    }
+    if (requestedOut.getTime() > now.getTime() + 60 * 1000) {
+        return 'That time has not come yet. Please pick a time that has already passed.';
+    }
+    if (requestedOut.getTime() <= requested.getTime()) {
+        return 'The time you left must be after the time you came in.';
+    }
+    return tooLateProblem(requestedOut, day, shift);
+}
+
+/** Why an arrival at `requested` is too early for this day, or null. */
+function arrivalTooEarlyProblem(requested, day, shift) {
+    const occ = isFlexibleShift(shift) ? null : occurrenceOnDay(shift, day);
+    if (occ && requested.getTime() < occ.start.getTime()) {
+        return `Your shift starts at ${fmt12(occ.start)}. You cannot ask for a punch-in before that.`;
+    }
+    if (!occ && requested.getTime() < istStartOfDay(day).getTime()) {
+        return 'Please pick a time on the same day.';
+    }
+    return null;
+}
+
+/**
  * Is this request allowed? Returns a plain-language reason when it is not,
  * or null when it is.
  *
@@ -135,36 +200,31 @@ function windowProblem(day, now, windowDays) {
  * @param {object} attendance the day's row (punchIn, punchOut, shifts, lunch*, date)
  * @param {object|null} shift the employee's shift; none means no shift bound
  * @param {Date} now
+ * @param {Date} [day]          IST midnight of the day, needed when it has no row
+ * @param {Date|null} [requestedOut] the leaving time, asked for only when the
+ *                              day has no punch-in at all (see missingDayProblem)
  */
-function correctionProblem({ field, requested, attendance, shift, now }) {
+function correctionProblem({ field, requested, attendance, shift, now, day = attendance?.date, requestedOut = null }) {
     if (!(requested instanceof Date) || Number.isNaN(requested.getTime())) return 'Please pick a time.';
-    if (!attendance) return 'There is no attendance on this day to correct. Please ask your admin to add it.';
+    if (!day) return 'Please pick the day.';
     if (requested.getTime() > now.getTime() + 60 * 1000) {
         return 'That time has not come yet. Please pick a time that has already passed.';
     }
 
     // A flexible shift counts time outside its usual hours, so a correction is
     // bounded by the day (as with no shift) rather than by the shift's times.
-    const flexible = isFlexibleShift(shift);
-    const occ = flexible ? null : occurrenceOnDay(shift, attendance.date);
-    const recordedIn = attendance.punchIn ? new Date(attendance.punchIn) : null;
+    const recordedIn = attendance?.punchIn ? new Date(attendance.punchIn) : null;
 
     if (field === 'punchIn') {
-        if (!recordedIn) return 'There is no punch-in on this day to correct. Please ask your admin to add it.';
+        if (!recordedIn) return missingDayProblem({ requested, requestedOut, day, shift, now });
         if (requested.getTime() >= recordedIn.getTime()) {
             return `Please pick a time before your punch-in (${fmt12(recordedIn)}).`;
         }
-        if (occ && requested.getTime() < occ.start.getTime()) {
-            return `Your shift starts at ${fmt12(occ.start)}. You cannot ask for a punch-in before that.`;
-        }
-        if (!occ && requested.getTime() < istStartOfDay(attendance.date).getTime()) {
-            return 'Please pick a time on the same day.';
-        }
-        return null;
+        return arrivalTooEarlyProblem(requested, day, shift);
     }
 
     if (field === 'punchOut') {
-        if (!recordedIn) return 'There is no punch-in on this day, so a punch-out cannot be added. Please ask your admin.';
+        if (!recordedIn) return 'You did not punch in on this day. Please choose "Forgot to punch in" instead.';
         const target = punchOutTarget(attendance);
         const after = target && target.punchIn ? new Date(target.punchIn) : recordedIn;
         if (requested.getTime() <= after.getTime()) {
@@ -174,17 +234,8 @@ function correctionProblem({ field, requested, attendance, shift, now }) {
         if (lunchBack && lunchBack.getTime() > after.getTime() && requested.getTime() <= lunchBack.getTime()) {
             return `Please pick a time after your lunch break ended (${fmt12(lunchBack)}).`;
         }
-        // A shift that counts time after its end takes a punch-out after it too.
-        const afterEnd = countsAfterShiftEnd(shift);
-        if (occ && !afterEnd && requested.getTime() > occ.end.getTime()) {
-            return `Your shift ends at ${fmt12(occ.end)}. You cannot ask for a punch-out after that.`;
-        }
-        // correctionDayEnd: a flexible NIGHT shift's day still runs past midnight,
-        // and past its usual end by the same margin a late punch-out gets.
-        const lastOnDay = (flexible || afterEnd) ? correctionDayEnd(attendance.date, shift, LATE_OUT_MARGIN_MS) : istEndOfDay(attendance.date);
-        if ((!occ || afterEnd) && requested.getTime() > lastOnDay.getTime()) {
-            return 'Please pick a time on the same day.';
-        }
+        const tooLate = tooLateProblem(requested, day, shift);
+        if (tooLate) return tooLate;
         const recOut = recordedPunchOut(attendance);
         if (recOut && Math.abs(new Date(recOut).getTime() - requested.getTime()) < 60 * 1000) {
             return `Your punch-out is already ${fmt12(recOut)}.`;
@@ -223,4 +274,5 @@ module.exports = {
     windowProblem,
     correctionProblem,
     correctionDayEnd,
+    isDayOver,
 };

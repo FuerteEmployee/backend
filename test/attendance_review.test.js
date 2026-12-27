@@ -976,8 +976,34 @@ test('correction: punch-in must be earlier than recorded and not before the shif
     assert.match(ask(10, 15), /before your punch-in/);
     assert.match(ask(9, 0), /shift starts at 9:30 AM/);
     assert.equal(ask(6, 0, null), null);                  // no shift, no bound
-    assert.match(pc.correctionProblem({ field: 'punchIn', requested: pcAt(2026, 9, 26, 9, 30), attendance: dayRow({}), shift: DAY_SHIFT, now }), /no punch-in on this day/);
-    assert.match(pc.correctionProblem({ field: 'punchIn', requested: pcAt(2026, 9, 26, 9, 30), attendance: null, shift: DAY_SHIFT, now }), /ask your admin/);
+    assert.match(pc.correctionProblem({ field: 'punchIn', requested: pcAt(2026, 9, 26, 9, 30), attendance: dayRow({}), shift: DAY_SHIFT, now }), /press Punch In first/);
+    assert.match(pc.correctionProblem({ field: 'punchIn', requested: pcAt(2026, 9, 26, 9, 30), attendance: null, day: pcAt(2026, 9, 26, 0, 0), shift: DAY_SHIFT, now }), /press Punch In first/);
+});
+
+test('correction: never punched in -- allowed once the shift is over, with both times', () => {
+    const day = pcAt(2026, 9, 26, 0, 0);
+    const T = (h, m, d = 26) => pcAt(2026, 9, d, h, m);
+    const ask = (inn, out, { now = T(19, 0), shift = DAY_SHIFT, attendance = null } = {}) =>
+        pc.correctionProblem({ field: 'punchIn', requested: inn, requestedOut: out, attendance, day, shift, now });
+    assert.equal(ask(T(9, 30), T(18, 30)), null);
+    assert.equal(ask(T(9, 30), T(18, 30), { attendance: dayRow({ status: 'absent' }) }), null); // marked absent
+    assert.equal(ask(T(9, 30), T(18, 30), { now: T(18, 30) }), null);                         // the very end
+    assert.match(ask(T(9, 30), T(12, 0), { now: T(15, 0) }), /press Punch In first/);          // still running
+    assert.match(ask(T(9, 30), null), /time you left/);
+    assert.match(ask(T(9, 0), T(18, 30)), /shift starts at 9:30 AM/);
+    assert.match(ask(T(9, 30), T(18, 45)), /shift ends at 6:30 PM/);
+    assert.match(ask(T(14, 0), T(13, 0)), /must be after/);
+    assert.equal(ask(T(9, 30), T(18, 45), { shift: { ...DAY_SHIFT, countAfterEnd: true } }), null);
+    // Flexible, or no shift: Punch In stays open all day, so only once the day is over.
+    for (const shift of [{ ...DAY_SHIFT, flexibleHours: true }, null]) {
+        assert.match(ask(T(8, 0), T(18, 0), { shift }), /press Punch In first/);
+        assert.equal(ask(T(8, 0), T(20, 0), { shift, now: T(10, 0, 27) }), null);
+    }
+    // A night shift is over the next morning.
+    assert.match(ask(T(22, 0), T(5, 0, 27), { shift: NIGHT_SHIFT, now: T(5, 30, 27) }), /press Punch In first/);
+    assert.equal(ask(T(22, 0), T(6, 0, 27), { shift: NIGHT_SHIFT, now: T(7, 0, 27) }), null);
+    // A forgotten punch-out on such a day points at the right choice.
+    assert.match(pc.correctionProblem({ field: 'punchOut', requested: T(18, 30), attendance: null, day, shift: DAY_SHIFT, now: T(19, 0) }), /Forgot to punch in/);
 });
 
 test('correction: punch-out after punch-in, not future, not past shift end', () => {
@@ -2198,6 +2224,85 @@ section('Blank (black) punch selfie is refused');
             shift: { ...MORNING, halfDayLateAfterMin: 0 },
         }, {});
         assert.ok(/Short hours for shift \(3h 59m of 7h 50m\)/.test(r.remarksAppend), r.remarksAppend);
+    });
+}
+// -- Punch location: is this person at their branch? (utils/punch_location.js) --
+{
+    const P = require('../src/utils/punch_location');
+    const OFFICE = { latitude: 22.3190421, longitude: 70.7671113, radius: 100 };
+    const north = (m) => ({ lat: OFFICE.latitude + m / 111195, lng: OFFICE.longitude });
+    const NOW = new Date('2026-12-22T04:04:35Z');
+    const at = (m, secondsAgo, o = {}) => ({ latitude: north(m).lat, longitude: north(m).lng, accuracy: 12, timestamp: new Date(NOW - secondsAgo * 1000), cached: false, ...o });
+    const inside = (m, accuracy, branches = [OFFICE]) => P.readingInside({ ...north(m), accuracy, branches, fallbackRadius: 3000 })?.via ?? null;
+    const trail = (points, windowMs = P.TRAIL_ARRIVE_MS, reading = null) => P.trailInside({ trail: points, reading, branches: [OFFICE], fallbackRadius: 3000, now: NOW, windowMs });
+    const sent = (m, accuracy = 10, secondsAgo = 0) => ({ ...north(m), accuracy, fixAt: new Date(NOW - secondsAgo * 1000).toISOString() });
+
+    test('punch location: inside the radius is accepted whatever the accuracy says', () => {
+        assert.equal(inside(99, null), 'radius');
+        assert.equal(inside(20, 140), 'radius');
+    });
+    test('punch location: 107 m +/- 12 m reaches a 100 m radius; 130 m +/- 12 m does not', () => {
+        assert.equal(inside(107, 12), 'accuracy');
+        assert.equal(inside(130, 12), null);
+    });
+    test('punch location: the error allowance is 25 m at most, however vague the reading', () => {
+        assert.equal(P.ALLOWANCE_MAX_M, 25);
+        assert.equal(inside(124, 150), 'accuracy');
+        assert.equal(inside(126, 150), null);
+        assert.equal(inside(925600, 150), null);
+        const small = { ...OFFICE, radius: 40 };
+        assert.equal(inside(64, 150, [small]), 'accuracy');
+        assert.equal(inside(66, 150, [small]), null);
+    });
+    test('punch location: unknown accuracy earns no allowance', () => {
+        for (const a of [null, undefined, 0, -5, NaN, 'junk']) assert.equal(inside(107, a), null, String(a));
+    });
+    test('punch location: with two branches, the one they are inside counts, not the nearest centre', () => {
+        const big = { latitude: north(400).lat, longitude: OFFICE.longitude, radius: 350 };
+        assert.equal(inside(150, null, [OFFICE, big]), 'radius');
+    });
+    test('punch location: the tracker inside moments ago is accepted, the newest reading wins', () => {
+        const hit = trail([at(20, 100), at(35, 20), at(140, 5)]);
+        assert.equal(Math.round(hit.distance), 35);
+        assert.equal(hit.via, 'trail');
+    });
+    test('punch location: an old, cached, weak, unknown-accuracy or future tracker reading is not evidence', () => {
+        assert.equal(trail([at(20, 181)]), null);
+        assert.equal(trail([at(20, 10, { cached: true })]), null);
+        assert.equal(trail([at(20, 10, { accuracy: 60 })]), null);
+        assert.equal(trail([at(20, 10, { accuracy: null })]), null);
+        assert.equal(trail([at(20, -120)]), null);
+        assert.equal(trail([]), null);
+        assert.equal(trail(null), null);
+    });
+    test('punch location: leaving allows five minutes, arriving three; the tracker gets no allowance', () => {
+        assert.ok(trail([at(20, 280)], P.TRAIL_LEAVE_MS));
+        assert.equal(trail([at(20, 280)]), null);
+        assert.equal(trail([at(107, 10)]), null);
+    });
+    test('punch location: inside minutes ago, but a good reading now is well past the fence: they walked off', () => {
+        assert.equal(trail([at(60, 283)], P.TRAIL_LEAVE_MS, sent(232)), null);
+        assert.equal(trail([at(20, 120)], P.TRAIL_ARRIVE_MS, sent(300)), null);
+        // The tracker's own later reading says the same when the phone sent none.
+        assert.equal(trail([at(300, 40), at(20, 170)]), null);
+    });
+    test('punch location: at the gate (within the exit buffer), or on a weak reading, the tracker still speaks for them', () => {
+        assert.ok(trail([at(70, 280)], P.TRAIL_LEAVE_MS, sent(140)));
+        assert.ok(trail([at(20, 120)], P.TRAIL_ARRIVE_MS, sent(400, 90)));
+        assert.ok(trail([at(20, 120)], P.TRAIL_ARRIVE_MS, sent(400, null)));
+    });
+    test('punch location: a position nobody could have walked to in the time is the phone jumping, not a person leaving', () => {
+        assert.ok(trail([at(20, 5)], P.TRAIL_ARRIVE_MS, sent(274, 8)));
+        // Parth's phone, 1 Oct: at the desk, then 814 m or 939 m "to within 8 m".
+        for (const gap of [30, 80, 150, 175]) assert.ok(trail([at(30, gap)], P.TRAIL_ARRIVE_MS, sent(814, 8)), `${gap} s`);
+        assert.ok(trail([at(939, 70), at(20, 170)]));
+    });
+    test('punch location: the tracker reading is the newer of the two: they have come in since', () => {
+        assert.ok(trail([at(40, 20)], P.TRAIL_ARRIVE_MS, sent(300, 10, 110)));
+        // A reading time that is missing, nonsense or in the future counts as now.
+        for (const fixAt of [undefined, null, 'junk', {}, new Date(+NOW + 36e5).toISOString()]) {
+            assert.equal(trail([at(20, 120)], P.TRAIL_ARRIVE_MS, { ...sent(300), fixAt }), null, String(fixAt));
+        }
     });
 }
 (async () => {

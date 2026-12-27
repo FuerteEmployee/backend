@@ -296,6 +296,8 @@ exports.submitRegularization = async (req, res) => {
                     attendance: row,
                     shift,
                     now: new Date(),
+                    day,
+                    requestedOut: requested.requestedPunchOut,
                 });
                 if (problem) return res.status(400).json({ message: problem });
             }

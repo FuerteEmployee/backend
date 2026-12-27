@@ -14,6 +14,7 @@ const {
     recordedPunchOut,
     windowProblem,
     correctionProblem,
+    isDayOver,
 } = require('../utils/punch_correction');
 const {
     approveCore,
@@ -138,6 +139,8 @@ exports.getCorrectionContext = async (req, res) => {
             now,
             outOfWindow: windowProblem(day, now, windowDays),
             hasAttendance: !!row,
+            // With no punch-in and the shift finished, the form asks for both times.
+            dayOver: isDayOver(day, shift, now),
             punchIn: row?.punchIn || null,
             punchOut: row ? recordedPunchOut(row) : null,
             // The punch-out must come after THIS (the session it corrects).
@@ -207,19 +210,20 @@ async function createCorrectionTicket(req, res, type) {
     if (!requested) return res.status(400).json({ message: 'Please pick the time.' });
 
     const attendance = await findDayRow(req.adminId, req.userId, day);
-    if (!attendance) {
-        // The approval path could create a day, but a punch-in with nothing
-        // else is an open day that never closes and pays nothing. A whole
-        // missing day is the admin's to add.
-        return res.status(400).json({
-            message: 'There is no attendance on this day. Please ask your admin to add it.',
-        });
-    }
+    // Never punched in: the request carries the leaving time too, so approval
+    // writes a whole day (see missingDayProblem). Ignored on any other request.
+    const wholeDay = spec.field === 'punchIn' && !attendance?.punchIn;
+    const requestedOut = wholeDay && typeof req.body.outTime === 'string'
+        ? correctionInstant(dayKey, req.body.outTime.trim(), shift)
+        : null;
 
-    const problem = correctionProblem({ field: spec.field, requested, attendance, shift, now });
+    const problem = correctionProblem({ field: spec.field, requested, attendance, shift, now, day, requestedOut });
     if (problem) return res.status(400).json({ message: problem });
 
-    const dup = await findOverlappingPending(req.adminId, req.userId, day, { [spec.requestedField]: requested });
+    const asked = { [spec.requestedField]: requested };
+    if (requestedOut) asked.requestedPunchOut = requestedOut;
+
+    const dup = await findOverlappingPending(req.adminId, req.userId, day, asked);
     if (dup) {
         return res.status(409).json({
             message: spec.field === 'punchIn'
@@ -228,14 +232,14 @@ async function createCorrectionTicket(req, res, type) {
         });
     }
 
-    const recordedTime = spec.field === 'punchIn' ? attendance.punchIn : recordedPunchOut(attendance);
+    const recordedTime = spec.field === 'punchIn' ? attendance?.punchIn : recordedPunchOut(attendance);
 
     const regularization = await Regularization.create({
         adminId: req.adminId,
         employeeId: req.userId,
         submittedBy: req.userId,
         date: istStartOfDay(day),
-        [spec.requestedField]: requested,
+        ...asked,
         reason: reason || spec.label,
     });
 
