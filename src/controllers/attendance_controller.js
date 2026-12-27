@@ -9,6 +9,8 @@ const Regularization = require('../models/Regularization');
 const { cloudinary } = require('../config/cloudinary');
 const { calculateAndSaveSalary } = require('./salary_controller');
 const { calculateDistance, nearestBranchDistance, PUNCH_MAX_ACCURACY_M } = require('../utils/distance');
+const { readingInside, trailInside, TRAIL_ARRIVE_MS, TRAIL_LEAVE_MS } = require('../utils/punch_location');
+const Tracking = require('../models/Tracking');
 const { MAX_SESSIONS, allSessions, gradeDay, computeWorkedMs, computeSessionWorkMs, isAfterShiftEnd } = require('../utils/shift_status');
 // Used only by the admin endpoints below (updateAttendance, getReports).
 const { computeSessionGrossMs, syncRootPunchOut, isDayOpen, requiredWorkMs, scheduledLunchMs, resolveGraceMs, dropLateOnFlexible } = require('../utils/shift_status');
@@ -168,6 +170,11 @@ function rejectPoorAccuracy(accuracy) {
     if (accuracy == null) return null;
     const acc = Number(accuracy);
     if (!Number.isFinite(acc) || acc <= 0) return null; // unknown, not poor
+    // A kilometre or more is not a weak signal: it is Android's "approximate
+    // location" permission, and no open area will ever improve it.
+    if (acc >= 1000) {
+        return 'Your phone is only sharing an approximate location. Allow "Precise location" for this app in your phone Settings, then try again.';
+    }
     if (acc > PUNCH_MAX_ACCURACY_M) {
         return `GPS accuracy is too poor (${Math.round(acc)}m). Please move to an open area for a better signal and try again.`;
     }
@@ -394,7 +401,7 @@ function evaluateGeofence({ user, settings, rules, location, isWFH, isDevicePunc
             return {
                 distance: rounded,
                 reject: {
-                    message: `You Are Not At Office Location (Distance: ${formatDistance(distance)})`,
+                    message: `You Are Not At Office Location (Distance: ${formatDistance(distance)}). Punching works within ${formatDistance(maxRadius)} of the office.`,
                     distance: rounded,
                 },
             };
@@ -423,6 +430,81 @@ function evaluateGeofence({ user, settings, rules, location, isWFH, isDevicePunc
     }
 
     return { distance: null, reject: null };
+}
+
+/**
+ * The location check every app punch goes through.
+ *
+ * `evaluateGeofence` judges the one reading the phone sent. When that says no,
+ * this looks at what we already hold before refusing: how wrong the reading may
+ * be, and where the phone's own tracker had the person moments ago
+ * (utils/punch_location.js). It never waits for, or asks for, another reading,
+ * and it can only turn a refusal into an accept, never the other way round.
+ *
+ * Returns what the DAY should store. On the tracker's word that is the tracker's
+ * reading, as auto punch-out stores the last confirmed inside position: the
+ * phone's own reading would show an accepted punch as a "Geo Violation".
+ * `event` is what the evidence log keeps: the phone's reading, untouched, and
+ * `basis`, why it was accepted.
+ *
+ * @returns {{ distance, reject, location, accuracy, fixAt, event }}
+ */
+async function checkPunchLocation({ req, user, settings, rules, location, accuracy, fixAt, isWFH, requireFix = false, closing = false, leaving = false }) {
+    const isDevicePunch = req.isDevicePunch;
+    const hasFix = location?.lat != null && location?.lng != null;
+    const geo = evaluateGeofence({ user, settings, rules, location, isWFH, isDevicePunch, requireFix, closing });
+    const reading = { lat: location?.lat, lng: location?.lng, accuracy, distanceFromBranch: geo.distance };
+    const accept = (basis, stored = {}) => ({
+        distance: geo.distance, reject: null, location, accuracy, fixAt, ...stored,
+        event: { ...reading, locationBasis: basis },
+    });
+
+    const fallbackRadius = settings?.attendance?.officeRadius || 3000;
+    const branches = [user?.branchId, ...(user?.branchIds || [])].filter((b) => b && b.geoFenceEnabled !== false);
+
+    // Nothing is being measured (work from home, a machine tap, location not
+    // required, the branch's check switched off): a weak signal is no reason to
+    // refuse either, because nobody is going to read the number.
+    if (isWFH || isDevicePunch || !rules.requireLocation || branches.length === 0) {
+        return geo.reject ? { reject: geo.reject } : accept(null);
+    }
+
+    const poor = hasFix ? rejectPoorAccuracy(accuracy) : null;
+    if (!poor && !geo.reject) return accept(hasFix ? 'radius' : null);
+    if (!poor && hasFix) {
+        const near = readingInside({ lat: location.lat, lng: location.lng, accuracy, branches, fallbackRadius });
+        if (near) return accept(near.via);
+    }
+
+    const now = new Date();
+    const windowMs = leaving ? TRAIL_LEAVE_MS : TRAIL_ARRIVE_MS;
+    let trail = [];
+    try {
+        trail = await Tracking.find({
+            adminId: req.adminId, employeeId: user._id,
+            timestamp: { $gte: new Date(now.getTime() - windowMs) },
+        }).sort({ timestamp: -1 }).limit(60).select('latitude longitude accuracy timestamp cached').lean();
+    } catch (e) {
+        // The tracker is only ever a reason to accept: without it, the phone's
+        // own reading decides, exactly as before.
+        console.warn('[punch-location] tracker lookup failed:', e.message);
+    }
+    const seen = trailInside({
+        trail, branches, fallbackRadius, now, windowMs,
+        reading: hasFix ? { lat: location.lat, lng: location.lng, accuracy, fixAt } : null,
+    });
+    if (seen) {
+        return accept('trail', {
+            distance: Math.round(seen.distance),
+            location: { lat: seen.lat, lng: seen.lng },
+            accuracy: seen.accuracy,
+            fixAt: new Date(seen.t),
+        });
+    }
+
+    // `distance` or `accuracy` in the answer tells the app this is about where
+    // they stand, so an older reading is worth taking again (punch-send.ts).
+    return { reject: poor ? { message: poor, retryable: true, accuracy: Math.round(Number(accuracy)) } : geo.reject };
 }
 
 function getAttendanceRules(user, settings) {
@@ -472,18 +554,9 @@ async function getEmployeeSummary(adminId, employeeId) {
 exports.punchIn = async (req, res) => {
     try {
         const employeeId = req.userId; // Use userId from protect middleware
-        const { location, photo, isWFH, address, accuracy, fixAt } = req.body;
+        const { photo, isWFH, address } = req.body;
+        let { location, accuracy, fixAt } = req.body;
 
-        // The accuracy gate exists to stop a cell-tower guess deciding whether
-        // somebody is standing at the office door. A Work From Home punch is
-        // not measured against any fence, so there is nothing for a poor fix to
-        // corrupt -- and refusing one would block the employee this mode exists
-        // to serve, who is indoors on wifi with no clear sky, over a number
-        // nobody is going to read. Position is still recorded, just not judged.
-        if (!isWFH) {
-            const accuracyError = rejectPoorAccuracy(accuracy);
-            if (accuracyError) return res.status(400).json({ message: accuracyError, retryable: true });
-        }
         const now = punchMoment(req);
 
         // 1. Fetch User, Shift and Settings. The shift comes first because it
@@ -537,7 +610,7 @@ exports.punchIn = async (req, res) => {
         if (blockAfterEnd && user?.shiftId && isAfterShiftEnd(user.shiftId, punchInTime, afterEndGraceMs)) {
             return res.status(400).json({
                 message: `Your ${user.shiftId.name ? `${user.shiftId.name} shift` : 'shift'} ended at ${hhmm12(user.shiftId.endTime)}. `
-                    + `Punch-in is closed for today. If you worked, ask your admin to add it through Attendance Regularization.`,
+                    + `Punch-in is closed for today. If you worked, send "Forgot to punch in" from Tickets, or ask your admin to add it.`,
                 shiftEnded: true,
             });
         }
@@ -588,8 +661,9 @@ exports.punchIn = async (req, res) => {
             if (sinceOutTooSoon) return res.status(400).json(sinceOutTooSoon);
 
             // The fence applies to EVERY session, not just the first one.
-            const reGeo = evaluateGeofence({ user, settings, rules, location, isWFH, isDevicePunch: req.isDevicePunch, requireFix: true });
+            const reGeo = await checkPunchLocation({ req, user, settings, rules, location, accuracy, fixAt, isWFH, requireFix: true });
             if (reGeo.reject) return res.status(400).json(reGeo.reject);
+            ({ location, accuracy, fixAt } = reGeo);
 
             // Perform multiple punch in
             const rePhoto = await resolvePunchPhoto(req, photo, 'punch in');
@@ -620,7 +694,7 @@ exports.punchIn = async (req, res) => {
                 adminId: req.adminId, employeeId, type: 'punch-in', at: punchInTime,
                 source: req.isDevicePunch ? (req.deviceSource || 'lens') : 'app',
                 sessionNumber: sessionCount + 1,
-                lat: location?.lat, lng: location?.lng, accuracy,
+                ...reGeo.event,
             });
 
             const summary = await getEmployeeSummary(req.adminId, employeeId);
@@ -643,8 +717,9 @@ exports.punchIn = async (req, res) => {
         // 4. Geofencing — compute distance to nearest branch whenever we can
         // (persisted below regardless of enforcement), but only HARD-REJECT
         // the punch when requireLocation is actually turned on for this user.
-        const geo = evaluateGeofence({ user, settings, rules, location, isWFH, isDevicePunch: req.isDevicePunch, requireFix: true });
+        const geo = await checkPunchLocation({ req, user, settings, rules, location, accuracy, fixAt, isWFH, requireFix: true });
         if (geo.reject) return res.status(400).json(geo.reject);
+        ({ location, accuracy, fixAt } = geo);
         const punchInDistance = geo.distance;
 
         // 4. Determine Status (late check only).
@@ -736,8 +811,7 @@ exports.punchIn = async (req, res) => {
         logAttendanceEvent({
             adminId: req.adminId, employeeId, type: 'punch-in', at: punchInTime,
             source: punchSource(req), sessionNumber: 1,
-            lat: location?.lat, lng: location?.lng, accuracy,
-            distanceFromBranch: punchInDistance,
+            ...geo.event,
         });
 
         // Get month stats for feedback
@@ -941,7 +1015,8 @@ exports.getPunchLog = async (req, res) => {
 exports.punchOut = async (req, res) => {
     try {
         const employeeId = req.userId;
-        const { location, photo, address, accuracy, fixAt } = req.body;
+        const { photo, address } = req.body;
+        let { location, accuracy, fixAt } = req.body;
 
         const now = punchMoment(req);
 
@@ -962,14 +1037,6 @@ exports.punchOut = async (req, res) => {
 
         if (!attendance) {
             return res.status(404).json({ message: 'No punch-in record found for today' });
-        }
-
-        // Same exemption as punch-in: a WFH day is not measured against any
-        // fence, so a poor indoor fix must not strand the employee unable to
-        // close a day they were allowed to open.
-        if (!attendance.isWFH) {
-            const accuracyError = rejectPoorAccuracy(accuracy);
-            if (accuracyError) return res.status(400).json({ message: accuracyError, retryable: true });
         }
 
         if (attendance.punchOut) {
@@ -1014,7 +1081,14 @@ exports.punchOut = async (req, res) => {
         // Ending the break and immediately punching out is the third face of
         // the same double tap. Only applies when a lunch-out was actually
         // recorded -- a day with no break has nothing to measure from.
-        const sinceLunchTooSoon = tooSoonSince(
+        //
+        // Not for a punch-out with a photo. That takes its own tap, the camera
+        // and Take Photo, so it is never the second half of a double tap -- and
+        // the app itself ends an open lunch the moment before it sends the
+        // punch-out, so this refused people for something they never did
+        // ("Lunch ended 1s ago"). All four refusals in December 2026 were
+        // people really leaving.
+        const sinceLunchTooSoon = photo ? null : tooSoonSince(
             attendance.lunchOutTime,
             minGapSeconds(settings, 'workMinGapSeconds'),
             { what: 'Lunch ended', doing: 'punching out' },
@@ -1027,11 +1101,13 @@ exports.punchOut = async (req, res) => {
         // stored and fed into worked-hours/half-day/payroll math.
         const punchOutTime = applyPunchRounding(now, 'Punch Out', settings);
 
-        const outGeo = evaluateGeofence({
-            user, settings, rules, location,
-            isWFH: attendance.isWFH, isDevicePunch: req.isDevicePunch, requireFix: true, closing: true,
+        const outGeo = await checkPunchLocation({
+            req, user, settings, rules, location, accuracy, fixAt,
+            isWFH: attendance.isWFH,
+            requireFix: true, closing: true, leaving: true,
         });
         if (outGeo.reject) return res.status(400).json(outGeo.reject);
+        ({ location, accuracy, fixAt } = outGeo);
         const punchOutDistance = outGeo.distance;
 
         const outPhoto = await resolvePunchPhoto(req, photo, 'punch out');
@@ -1143,8 +1219,7 @@ exports.punchOut = async (req, res) => {
             adminId: req.adminId, employeeId, type: 'punch-out', at: punchOutTime,
             source: req.isDevicePunch ? (req.deviceSource || 'lens') : 'app',
             sessionNumber: closedSessionNumber,
-            lat: location?.lat, lng: location?.lng, accuracy,
-            distanceFromBranch: punchOutDistance,
+            ...outGeo.event,
             closeReason: req.isDevicePunch ? 'device' : 'manual',
         });
 
@@ -1172,7 +1247,8 @@ exports.punchOut = async (req, res) => {
 exports.lunchIn = async (req, res) => {
     try {
         const employeeId = req.userId; // never the body: that let a caller start or end a co-worker's lunch
-        const { location, address, accuracy } = req.body;
+        const { address } = req.body;
+        let { location, accuracy } = req.body;
         const now = punchMoment(req);
 
         const user = await User.findById(employeeId).populate('shiftId branchId branchIds');
@@ -1186,12 +1262,6 @@ exports.lunchIn = async (req, res) => {
 
         if (!attendance) {
             return res.status(404).json({ message: 'No attendance record found for today' });
-        }
-
-        // WFH days are not fenced, so a poor fix is no reason to refuse (as punch-in).
-        if (!attendance.isWFH) {
-            const accuracyError = rejectPoorAccuracy(accuracy);
-            if (accuracyError) return res.status(400).json({ message: accuracyError, retryable: true });
         }
 
         if (attendance.punchOut) {
@@ -1238,12 +1308,13 @@ exports.lunchIn = async (req, res) => {
         );
         if (sinceArrivalTooSoon) return res.status(400).json(sinceArrivalTooSoon);
 
-        const lunchInGeo = evaluateGeofence({
-            user, settings, rules, location,
+        const lunchInGeo = await checkPunchLocation({
+            req, user, settings, rules, location, accuracy,
             isWFH: attendance.isWFH || attendance.remarks === 'Work From Home',
-            isDevicePunch: req.isDevicePunch, closing: true,
+            closing: true, leaving: true,
         });
         if (lunchInGeo.reject) return res.status(400).json(lunchInGeo.reject);
+        ({ location, accuracy } = lunchInGeo);
         const lunchInDistance = lunchInGeo.distance;
 
         if (attendance.lunchOutTime) {
@@ -1266,8 +1337,7 @@ exports.lunchIn = async (req, res) => {
         logAttendanceEvent({
             adminId: req.adminId, employeeId, type: 'lunch-in', at: attendance.lunchInTime,
             source: punchSource(req), sessionNumber: Math.max(1, (attendance.shifts || []).length),
-            lat: location?.lat, lng: location?.lng, accuracy,
-            distanceFromBranch: lunchInDistance,
+            ...lunchInGeo.event,
         });
 
         res.json(rebuilt || attendance);
@@ -1279,7 +1349,8 @@ exports.lunchIn = async (req, res) => {
 exports.lunchOut = async (req, res) => {
     try {
         const employeeId = req.userId; // never the body: that let a caller start or end a co-worker's lunch
-        const { location, address, accuracy } = req.body;
+        const { address } = req.body;
+        let { location, accuracy } = req.body;
         const now = punchMoment(req);
 
         const user = await User.findById(employeeId).populate('shiftId branchId branchIds');
@@ -1293,11 +1364,6 @@ exports.lunchOut = async (req, res) => {
 
         if (!attendance) {
             return res.status(404).json({ message: 'No attendance record found for today' });
-        }
-
-        if (!attendance.isWFH) {
-            const accuracyError = rejectPoorAccuracy(accuracy);
-            if (accuracyError) return res.status(400).json({ message: accuracyError, retryable: true });
         }
 
         if (attendance.punchOut) {
@@ -1329,6 +1395,10 @@ exports.lunchOut = async (req, res) => {
 
 
         if (attendance.lunchOutTime) {
+            // The app sends a tap once more when the first answer was lost on
+            // the way. Same rule as a repeated Start Lunch: it is done, say so.
+            const ago = now.getTime() - new Date(attendance.lunchOutTime).getTime();
+            if (ago >= 0 && ago < 60 * 1000) return res.json(attendance);
             return res.status(400).json({ message: 'Already recorded lunch-out for today' });
         }
 
@@ -1345,12 +1415,13 @@ exports.lunchOut = async (req, res) => {
         );
         if (lunchTooSoon) return res.status(400).json(lunchTooSoon);
 
-        const lunchOutGeo = evaluateGeofence({
-            user, settings, rules, location,
+        const lunchOutGeo = await checkPunchLocation({
+            req, user, settings, rules, location, accuracy,
             isWFH: attendance.isWFH || attendance.remarks === 'Work From Home',
-            isDevicePunch: req.isDevicePunch, closing: true,
+            closing: true, leaving: false,
         });
         if (lunchOutGeo.reject) return res.status(400).json(lunchOutGeo.reject);
+        ({ location, accuracy } = lunchOutGeo);
         const lunchOutDistance = lunchOutGeo.distance;
 
         attendance.lunchOutTime = applyPunchRounding(now, 'Lunch Out', settings);
@@ -1369,8 +1440,7 @@ exports.lunchOut = async (req, res) => {
         logAttendanceEvent({
             adminId: req.adminId, employeeId, type: 'lunch-out', at: attendance.lunchOutTime,
             source: punchSource(req), sessionNumber: Math.max(1, (attendance.shifts || []).length),
-            lat: location?.lat, lng: location?.lng, accuracy,
-            distanceFromBranch: lunchOutDistance,
+            ...lunchOutGeo.event,
         });
 
         res.json(rebuilt || attendance);

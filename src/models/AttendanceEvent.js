@@ -53,6 +53,13 @@ const AttendanceEventSchema = new mongoose.Schema({
     // Precomputed so a feed or audit does not have to re-derive geometry, and
     // so it stays correct even if the branch is later moved or deleted.
     distanceFromBranch: { type: Number, default: null },
+    // Why the punch passed the location check (utils/punch_location.js):
+    // 'radius' the reading was inside; 'accuracy' the reading's own error
+    // reached the circle; 'trail' the phone's tracker had them inside moments
+    // before. null = nothing was checked. lat/lng/accuracy/distance above are
+    // always the phone's own reading, so a disputed punch can be judged on
+    // exactly what the server was told.
+    locationBasis: { type: String, enum: [null, 'radius', 'accuracy', 'trail'], default: null },
 
     // Why a close happened, when it was not the employee pressing the button.
     closeReason: {

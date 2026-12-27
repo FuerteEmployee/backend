@@ -1,6 +1,10 @@
 const AttendanceEvent = require('../models/AttendanceEvent');
 const { istDateKey } = require('./attendance_helpers');
 
+// Missing stays missing. Number(null) is 0, which stored a punch with no
+// location as being at 0,0 and "0 m from the branch".
+const finiteOrNull = (v) => (v == null || !Number.isFinite(Number(v)) ? null : Number(v));
+
 /**
  * Record one punch in the append-only event log.
  *
@@ -22,6 +26,7 @@ function logAttendanceEvent({
     lng = null,
     accuracy = null,
     distanceFromBranch = null,
+    locationBasis = null,
     closeReason = null,
 }) {
     try {
@@ -43,10 +48,11 @@ function logAttendanceEvent({
             source,
             at: when,
             sessionNumber,
-            lat: Number.isFinite(Number(lat)) ? Number(lat) : null,
-            lng: Number.isFinite(Number(lng)) ? Number(lng) : null,
+            lat: finiteOrNull(lat),
+            lng: finiteOrNull(lng),
             accuracy: acc,
-            distanceFromBranch: Number.isFinite(Number(distanceFromBranch)) ? Number(distanceFromBranch) : null,
+            distanceFromBranch: finiteOrNull(distanceFromBranch),
+            locationBasis,
             closeReason,
         }).catch((err) => {
             console.error('[attendance-event] write failed:', err.message);
