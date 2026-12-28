@@ -589,3 +589,53 @@ exports.adminDeleteFace = async (req, res) => {
         sendError(res, err, 'adminDeleteFace');
     }
 };
+
+/**
+ * GET /api/lens/attendance?date=YYYY-MM-DD -- READ-ONLY day sheet for the CRM
+ * sync (CRM shows BeOnTime punches in its HRMS pages). One row per employee
+ * with a record that day: punch in/out, lunch, every shift, work time. Email
+ * is included so the CRM can match its own staff. Nothing is written here.
+ * Use a separate kiosk key named e.g. "CRM Sync" so it can be revoked alone.
+ */
+exports.attendanceDay = async (req, res) => {
+    try {
+        const date = String(req.query.date || istDateKey(new Date()));
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return res.status(400).json({ message: 'date must be YYYY-MM-DD' });
+        const start = new Date(`${date}T00:00:00+05:30`);
+        if (Number.isNaN(start.getTime())) return res.status(400).json({ message: 'Invalid date' });
+        const end = new Date(start.getTime() + 24 * 3600 * 1000);
+        const rows = await Attendance.find({
+            adminId: oid(req.adminId),
+            $or: [{ dayKey: date }, { dayKey: null, date: { $gte: start, $lt: end } }],
+        })
+            .select('employeeId punchIn punchOut lunchInTime lunchOutTime shifts totalWorkMs status wasLate isWFH autoPunchOut punchOutIsProvisional updatedAt')
+            .lean();
+        const people = await User.find({ _id: { $in: rows.map((r) => r.employeeId) }, adminId: oid(req.adminId) }).select('name email').lean();
+        const byId = new Map(people.map((p) => [String(p._id), p]));
+        res.json({
+            date,
+            rows: rows.filter((r) => byId.has(String(r.employeeId))).map((r) => {
+                const p = byId.get(String(r.employeeId));
+                return {
+                    employeeId: r.employeeId,
+                    name: p.name || '',
+                    email: (p.email || '').trim().toLowerCase() || null,
+                    punchIn: r.punchIn || null,
+                    punchOut: r.punchOut || null,
+                    lunchIn: r.lunchInTime || null,
+                    lunchOut: r.lunchOutTime || null,
+                    shifts: (r.shifts || []).map((s) => ({ punchIn: s.punchIn || null, punchOut: s.punchOut || null, closeReason: s.closeReason || null })),
+                    totalWorkMs: r.totalWorkMs || 0,
+                    status: r.status,
+                    wasLate: !!r.wasLate,
+                    isWFH: !!r.isWFH,
+                    autoPunchOut: !!r.autoPunchOut,
+                    provisionalOut: !!r.punchOutIsProvisional,
+                    updatedAt: r.updatedAt,
+                };
+            }),
+        });
+    } catch (err) {
+        sendError(res, err, 'attendanceDay');
+    }
+};
