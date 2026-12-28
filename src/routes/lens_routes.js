@@ -29,5 +29,6 @@ router.delete('/faces/:employeeId', ...kiosk, lens.requireEnrollGrant, lens.dele
 router.post('/taps', ...kiosk, lens.recordSighting);
 router.get('/activity', ...kiosk, lens.activity);
 router.get('/on-duty', ...kiosk, lens.onDuty);
+router.get('/attendance', ...kiosk, lens.attendanceDay); // READ-ONLY day sheet for the CRM sync
 
 module.exports = router;
