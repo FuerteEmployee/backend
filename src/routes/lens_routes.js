@@ -1,10 +1,10 @@
 const express = require('express');
 const router = express.Router();
-const { protect, adminOnly, panelOnly, checkPermission, protectLens } = require('../middleware/auth.middleware');
+const { protect, adminOnly, panelOnly, checkPermission, protectLens, protectCrm } = require('../middleware/auth.middleware');
 const { checkSubscription, checkModuleAccess } = require('../middleware/subscription.middleware');
 const lens = require('../controllers/lens_controller');
 
-// Face kiosk (BOTLens). Three callers, three guards -- see lens_controller.js.
+// Face kiosk (BOTLens). Four callers, four guards -- see lens_controller.js.
 
 // 1. The admin, signed in on the kiosk, creating it. Their own token.
 router.post('/kiosks', protect, adminOnly, checkSubscription, checkModuleAccess('attendance'), lens.createKiosk);
@@ -29,5 +29,9 @@ router.delete('/faces/:employeeId', ...kiosk, lens.requireEnrollGrant, lens.dele
 router.post('/taps', ...kiosk, lens.recordSighting);
 router.get('/activity', ...kiosk, lens.activity);
 router.get('/on-duty', ...kiosk, lens.onDuty);
+
+// 4. The company's CRM, with its own read-only key. This one route only: a
+//    kiosk key does not open it, and the CRM's key opens nothing else.
+router.get('/attendance', protectCrm, checkSubscription, checkModuleAccess('attendance'), lens.attendanceDay);
 
 module.exports = router;

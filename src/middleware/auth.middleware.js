@@ -1,6 +1,7 @@
 const jwt = require('jsonwebtoken');
 const User = require('../models/User');
 const { isFrozenUser, isFrozenTenant, sendFrozen } = require('../utils/frozen_tenants');
+const { isCrmKey, hashCrmKey } = require('../utils/crm_key');
 
 const protect = async (req, res, next) => {
     let token;
@@ -202,5 +203,43 @@ const protectLens = async (req, res, next) => {
     }
 };
 
-module.exports = { protect, adminOnly, panelOnly, superAdminOnly, checkPermission, protectLens };
+// ── The CRM's read-only key ─────────────────────────────────────────────────
+//
+// Opens the day attendance sheet and nothing else. Not a JWT: a random key
+// whose hash is looked up (models/CrmKey.js), so `protect` and `protectLens`
+// refuse it, and this refuses every sign-in and every kiosk key.
+const CRM_USED_THROTTLE_MS = 5 * 60 * 1000;
+
+const protectCrm = async (req, res, next) => {
+    try {
+        const header = req.headers.authorization || '';
+        const key = header.startsWith('Bearer ') ? header.slice(7).trim() : header.trim();
+        const refuse = () => res.status(401).json({ code: 'crm_key_invalid', message: 'This CRM key is not valid or was switched off.' });
+        if (!isCrmKey(key)) return refuse();
+
+        const CrmKey = require('../models/CrmKey');
+        const record = await CrmKey.findOne({ keyHash: hashCrmKey(key), revokedAt: null }).lean();
+        if (!record) return refuse();
+
+        if (isFrozenTenant(record.adminId)) return sendFrozen(res);
+        const admin = await User.findOne({ _id: record.adminId, role: 'admin' }).select('isActive status').lean();
+        if (!admin || admin.isActive === false || admin.status === 'inactive') {
+            return res.status(401).json({ code: 'company_inactive', message: "This company's B.O.T account is switched off." });
+        }
+
+        req.adminId = String(record.adminId);
+        // A role no other guard accepts, like the kiosk's.
+        req.user = { role: 'crm-reader', adminId: req.adminId };
+
+        if (!record.lastUsedAt || Date.now() - new Date(record.lastUsedAt).getTime() > CRM_USED_THROTTLE_MS) {
+            CrmKey.updateOne({ _id: record._id }, { $set: { lastUsedAt: new Date() } }).catch(() => {});
+        }
+        return next();
+    } catch (error) {
+        console.error('[crm] key check failed:', error.message);
+        return res.status(500).json({ message: 'Could not check this key. Try again.' });
+    }
+};
+
+module.exports = { protect, adminOnly, panelOnly, superAdminOnly, checkPermission, protectLens, protectCrm };
 

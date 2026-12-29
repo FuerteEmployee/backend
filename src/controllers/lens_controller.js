@@ -8,11 +8,12 @@
 // The kiosk shows the answer this file sends back, so the kiosk and the
 // attendance record can no longer disagree.
 //
-// Three kinds of caller:
+// Four kinds of caller:
 //   · the admin signing in on a kiosk (their own token) -- creates the kiosk
 //     and gets the kiosk's key;
 //   · the kiosk itself (its key, protectLens) -- faces, employees, taps;
-//   · the admin panel (panelOnly) -- lists and switches off kiosks and faces.
+//   · the admin panel (panelOnly) -- lists and switches off kiosks and faces;
+//   · the company's CRM (its read-only key, protectCrm) -- the day sheet only.
 // ─────────────────────────────────────────────────────────────────────────────
 
 const crypto = require('crypto');
@@ -587,5 +588,56 @@ exports.adminDeleteFace = async (req, res) => {
         res.json({ ok: true });
     } catch (err) {
         sendError(res, err, 'adminDeleteFace');
+    }
+};
+
+/**
+ * GET /api/lens/attendance?date=YYYY-MM-DD -- READ-ONLY day sheet for the CRM
+ * sync (CRM shows BeOnTime punches in its HRMS pages). One row per employee
+ * with a record that day: punch in/out, lunch, every shift, work time. Email
+ * is included so the CRM can match its own staff. Nothing is written here.
+ * Opened only by the CRM's own read-only key (protectCrm, scripts/crm_key.js).
+ */
+exports.attendanceDay = async (req, res) => {
+    try {
+        const date = String(req.query.date || istDateKey(new Date()));
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return res.status(400).json({ message: 'date must be YYYY-MM-DD' });
+        const start = new Date(`${date}T00:00:00+05:30`);
+        // 31 Feb parses as 3 March: the day must read back as itself.
+        if (Number.isNaN(start.getTime()) || istDateKey(start) !== date) return res.status(400).json({ message: 'Invalid date' });
+        const end = new Date(start.getTime() + 24 * 3600 * 1000);
+        const rows = await Attendance.find({
+            adminId: oid(req.adminId),
+            $or: [{ dayKey: date }, { dayKey: null, date: { $gte: start, $lt: end } }],
+        })
+            .select('employeeId punchIn punchOut lunchInTime lunchOutTime shifts totalWorkMs status wasLate isWFH autoPunchOut punchOutIsProvisional updatedAt')
+            .lean();
+        const people = await User.find({ _id: { $in: rows.map((r) => r.employeeId) }, adminId: oid(req.adminId) }).select('name email').lean();
+        const byId = new Map(people.map((p) => [String(p._id), p]));
+        res.json({
+            date,
+            rows: rows.filter((r) => byId.has(String(r.employeeId))).map((r) => {
+                const p = byId.get(String(r.employeeId));
+                return {
+                    employeeId: r.employeeId,
+                    name: p.name || '',
+                    email: (p.email || '').trim().toLowerCase() || null,
+                    punchIn: r.punchIn || null,
+                    punchOut: r.punchOut || null,
+                    lunchIn: r.lunchInTime || null,
+                    lunchOut: r.lunchOutTime || null,
+                    shifts: (r.shifts || []).map((s) => ({ punchIn: s.punchIn || null, punchOut: s.punchOut || null, closeReason: s.closeReason || null })),
+                    totalWorkMs: r.totalWorkMs || 0,
+                    status: r.status,
+                    wasLate: !!r.wasLate,
+                    isWFH: !!r.isWFH,
+                    autoPunchOut: !!r.autoPunchOut,
+                    provisionalOut: !!r.punchOutIsProvisional,
+                    updatedAt: r.updatedAt,
+                };
+            }),
+        });
+    } catch (err) {
+        sendError(res, err, 'attendanceDay');
     }
 };
