@@ -1,8 +1,10 @@
 // READ-ONLY lists for the company's CRM (the CRM copies them into its own HRMS
 // pages and Staff Performance report). Opened only by the CRM's own key
 // (protectCrm, scripts/crm_key.js), always scoped to that key's company
-// (req.adminId). Nothing is written here. Salary data is deliberately NOT
-// exposed. Same key and guard as GET /api/lens/attendance.
+// (req.adminId). Nothing is written here. Same key and guard as
+// GET /api/lens/attendance. Monthly salary records are exposed read-only
+// (GET /crm/salaries) because the company asked to see payroll in its CRM;
+// bank details and salary structures are not.
 const mongoose = require('mongoose');
 const User = require('../models/User');
 const Leave = require('../models/Leave');
@@ -11,6 +13,7 @@ const Festival = require('../models/Festival');
 const Shift = require('../models/Shift');
 const Department = require('../models/Department');
 const Branch = require('../models/Branch');
+const Salary = require('../models/Salary');
 
 const oid = (v) => new mongoose.Types.ObjectId(String(v));
 const DAY = /^\d{4}-\d{2}-\d{2}$/;
@@ -166,5 +169,65 @@ exports.shifts = async (req, res) => {
         });
     } catch (err) {
         sendError(res, err, 'shifts');
+    }
+};
+
+const MONTH = /^\d{4}-(0[1-9]|1[0-2])$/;
+const ym = (y, m) => y * 100 + m;
+
+/**
+ * GET /api/lens/crm/salaries?from=YYYY-MM&to=YYYY-MM -- monthly salary records
+ * (gross / net, earnings and deductions lines, day buckets, paid or not) with
+ * the employee's email, for the CRM's payroll pages. Read-only.
+ */
+exports.salaries = async (req, res) => {
+    try {
+        const from = req.query.from ? String(req.query.from) : null;
+        const to = req.query.to ? String(req.query.to) : null;
+        if ((from && !MONTH.test(from)) || (to && !MONTH.test(to))) {
+            return res.status(400).json({ message: 'from / to must be YYYY-MM' });
+        }
+        const admin = oid(req.adminId);
+        const rows = await Salary.find({ adminId: admin })
+            .select('employeeId baseSalary bonus deductions month year totalSalary status paidAt breakdown employmentType remarks buckets payableDays totalDaysInWindow grossSalary netSalary needsReview updatedAt')
+            .lean();
+        const lo = from ? ym(Number(from.slice(0, 4)), Number(from.slice(5))) : 0;
+        const hi = to ? ym(Number(to.slice(0, 4)), Number(to.slice(5))) : Infinity;
+        const inRange = rows.filter((r) => { const k = ym(r.year, r.month); return k >= lo && k <= hi; });
+        const people = await User.find({ _id: { $in: inRange.map((r) => r.employeeId) }, adminId: admin }).select('name email').lean();
+        const byId = new Map(people.map((p) => [String(p._id), p]));
+        const lines = (arr) => (Array.isArray(arr) ? arr : []).map((x) => ({ name: x.name || '', amount: Number(x.amount) || 0, included: x.included !== false }));
+        res.json({
+            rows: inRange.filter((r) => byId.has(String(r.employeeId))).map((r) => {
+                const p = byId.get(String(r.employeeId));
+                return {
+                    salaryId: r._id,
+                    employeeId: r.employeeId,
+                    name: p.name || '',
+                    email: emailOf(p.email),
+                    month: r.month,
+                    year: r.year,
+                    employmentType: r.employmentType || 'monthly',
+                    baseSalary: r.baseSalary ?? 0,
+                    bonus: r.bonus ?? 0,
+                    deductions: r.deductions ?? 0,
+                    grossSalary: r.grossSalary ?? null,
+                    netSalary: r.netSalary ?? r.totalSalary ?? 0,
+                    totalSalary: r.totalSalary ?? 0,
+                    earningsLines: lines(r.breakdown?.earnings),
+                    deductionLines: lines(r.breakdown?.deductions),
+                    buckets: r.buckets || {},
+                    payableDays: r.payableDays ?? null,
+                    totalDays: r.totalDaysInWindow ?? null,
+                    status: r.status,
+                    needsReview: !!r.needsReview,
+                    paidAt: r.paidAt || null,
+                    remarks: r.remarks || '',
+                    updatedAt: r.updatedAt,
+                };
+            }),
+        });
+    } catch (err) {
+        sendError(res, err, 'salaries');
     }
 };
