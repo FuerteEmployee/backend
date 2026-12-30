@@ -14,9 +14,16 @@ const Shift = require('../models/Shift');
 const Department = require('../models/Department');
 const Branch = require('../models/Branch');
 const Salary = require('../models/Salary');
+const { istDateKey } = require('../utils/attendance_helpers');
 
 const oid = (v) => new mongoose.Types.ObjectId(String(v));
 const DAY = /^\d{4}-\d{2}-\d{2}$/;
+/** A real calendar day: 31 Feb parses as 3 March, so it must read back as itself. */
+const isDay = (v) => {
+    if (!DAY.test(v)) return false;
+    const d = new Date(`${v}T00:00:00+05:30`);
+    return !Number.isNaN(d.getTime()) && istDateKey(d) === v;
+};
 const emailOf = (e) => (e || '').trim().toLowerCase() || null;
 
 function sendError(res, err, where) {
@@ -28,8 +35,8 @@ function sendError(res, err, where) {
 function rangeOf(req, res) {
     const from = req.query.from ? String(req.query.from) : null;
     const to = req.query.to ? String(req.query.to) : null;
-    if ((from && !DAY.test(from)) || (to && !DAY.test(to))) {
-        res.status(400).json({ message: 'from / to must be YYYY-MM-DD' });
+    if ((from && !isDay(from)) || (to && !isDay(to))) {
+        res.status(400).json({ message: 'from / to must be a real date, YYYY-MM-DD' });
         return null;
     }
     return { from, to };
@@ -173,7 +180,6 @@ exports.shifts = async (req, res) => {
 };
 
 const MONTH = /^\d{4}-(0[1-9]|1[0-2])$/;
-const ym = (y, m) => y * 100 + m;
 
 /**
  * GET /api/lens/crm/salaries?from=YYYY-MM&to=YYYY-MM -- monthly salary records
@@ -188,17 +194,20 @@ exports.salaries = async (req, res) => {
             return res.status(400).json({ message: 'from / to must be YYYY-MM' });
         }
         const admin = oid(req.adminId);
-        const rows = await Salary.find({ adminId: admin })
+        const q = { adminId: admin };
+        const part = (v) => ({ year: Number(v.slice(0, 4)), month: Number(v.slice(5)) });
+        const range = [];
+        if (from) { const f = part(from); range.push({ $or: [{ year: { $gt: f.year } }, { year: f.year, month: { $gte: f.month } }] }); }
+        if (to) { const t = part(to); range.push({ $or: [{ year: { $lt: t.year } }, { year: t.year, month: { $lte: t.month } }] }); }
+        if (range.length) q.$and = range;
+        const rows = await Salary.find(q)
             .select('employeeId baseSalary bonus deductions month year totalSalary status paidAt breakdown employmentType remarks buckets payableDays totalDaysInWindow grossSalary netSalary needsReview updatedAt')
             .lean();
-        const lo = from ? ym(Number(from.slice(0, 4)), Number(from.slice(5))) : 0;
-        const hi = to ? ym(Number(to.slice(0, 4)), Number(to.slice(5))) : Infinity;
-        const inRange = rows.filter((r) => { const k = ym(r.year, r.month); return k >= lo && k <= hi; });
-        const people = await User.find({ _id: { $in: inRange.map((r) => r.employeeId) }, adminId: admin }).select('name email').lean();
+        const people = await User.find({ _id: { $in: rows.map((r) => r.employeeId) }, adminId: admin }).select('name email').lean();
         const byId = new Map(people.map((p) => [String(p._id), p]));
         const lines = (arr) => (Array.isArray(arr) ? arr : []).map((x) => ({ name: x.name || '', amount: Number(x.amount) || 0, included: x.included !== false }));
         res.json({
-            rows: inRange.filter((r) => byId.has(String(r.employeeId))).map((r) => {
+            rows: rows.filter((r) => byId.has(String(r.employeeId))).map((r) => {
                 const p = byId.get(String(r.employeeId));
                 return {
                     salaryId: r._id,
