@@ -30,8 +30,16 @@ router.post('/taps', ...kiosk, lens.recordSighting);
 router.get('/activity', ...kiosk, lens.activity);
 router.get('/on-duty', ...kiosk, lens.onDuty);
 
-// 4. The company's CRM, with its own read-only key. This one route only: a
-//    kiosk key does not open it, and the CRM's key opens nothing else.
+// 4. The company's CRM, with its own read-only key. Only these read-only routes: a
+//    kiosk key does not open them, and the CRM's key opens nothing else.
 router.get('/attendance', protectCrm, checkSubscription, checkModuleAccess('attendance'), lens.attendanceDay);
+
+// Same CRM key, same guard: read-only lists for the CRM's HRMS pages.
+const crmSync = require('../controllers/crm_sync_controller');
+router.get('/crm/employees', protectCrm, checkSubscription, crmSync.employees);
+router.get('/crm/leaves', protectCrm, checkSubscription, crmSync.leaves);
+router.get('/crm/holidays', protectCrm, checkSubscription, crmSync.holidays);
+router.get('/crm/shifts', protectCrm, checkSubscription, crmSync.shifts);
+router.get('/crm/salaries', protectCrm, checkSubscription, crmSync.salaries);
 
 module.exports = router;
